@@ -13,6 +13,9 @@ interface SessionDao {
     @Query("SELECT * FROM sessions ORDER BY starred DESC, updatedAt DESC")
     fun observeAll(): Flow<List<SessionEntity>>
 
+    @Query("SELECT * FROM sessions ORDER BY starred DESC, updatedAt DESC")
+    suspend fun all(): List<SessionEntity>
+
     @Query("SELECT * FROM sessions WHERE id = :id")
     fun observe(id: Long): Flow<SessionEntity?>
 

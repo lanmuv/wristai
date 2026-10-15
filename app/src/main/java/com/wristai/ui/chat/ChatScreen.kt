@@ -1,0 +1,279 @@
+package com.wristai.ui.chat
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.wear.compose.material.Icon
+import androidx.wear.compose.material.Text
+import com.wristai.WristApp
+import com.wristai.data.db.MessageEntity
+import com.wristai.llm.Caps
+import com.wristai.llm.Http
+import com.wristai.ui.Actions
+import com.wristai.ui.LocalPermissions
+import com.wristai.ui.common.LocalOverlays
+import com.wristai.ui.common.LocalSettings
+import com.wristai.ui.common.MenuItem
+import com.wristai.ui.common.Pill
+import com.wristai.ui.common.RoundButton
+import com.wristai.ui.common.WIcons
+import com.wristai.ui.common.crownScroll
+import com.wristai.ui.common.menu
+import com.wristai.ui.input.TextRequest
+import com.wristai.ui.input.input
+import com.wristai.ui.theme.LocalAccentBrush
+import com.wristai.ui.theme.LocalPalette
+import com.wristai.ui.theme.WColors
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+
+@Composable
+fun ChatScreen(active: Boolean) {
+    val app = WristApp.instance
+    val engine = app.engine
+    val s = LocalSettings.current
+    val overlays = LocalOverlays.current
+    val perms = LocalPermissions.current
+    val ctx = LocalContext.current
+    val p = LocalPalette.current
+
+    val sid by engine.sessionId.collectAsState()
+    val messages by remember(sid) {
+        if (sid == 0L) flowOf(emptyList()) else app.db.messages().observe(sid)
+    }.collectAsState(emptyList())
+    val session by remember(sid) {
+        if (sid == 0L) flowOf(null) else app.db.sessions().observe(sid)
+    }.collectAsState(null)
+    val live by engine.live.collectAsState()
+    val ask by engine.ask.collectAsState()
+    val busy by engine.busy.collectAsState()
+    val speaking by app.voice.speaking.collectAsState()
+
+    val suggestions = remember(session?.suggestions) {
+        session?.suggestions?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { Http.json.decodeFromString(ListSerializer(String.serializer()), it) }.getOrNull() }
+            .orEmpty()
+    }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val atBottom by remember { derivedStateOf { listState.firstVisibleItemIndex <= 1 } }
+
+    // 新消息出现时，如果本来就在底部附近，跟随到底部
+    LaunchedEffect(messages.size, sid) {
+        if (listState.firstVisibleItemIndex <= 3) listState.animateScrollToItem(0)
+    }
+
+    fun copy(text: String) {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("WristAI", text))
+        engine.notify("已复制")
+    }
+
+    fun userMenu(m: MessageEntity) = overlays.menu(
+        null,
+        listOf(
+            MenuItem("编辑后重发") {
+                overlays.input(TextRequest("编辑消息", initial = m.content) { t -> engine.editAndResend(m.id, t) })
+            },
+            MenuItem("复制") { copy(m.content) },
+            MenuItem("朗读") { app.voice.speak(m.id, m.content) },
+            MenuItem("删除", danger = true) { engine.deleteMessage(m.id) },
+        ),
+    )
+
+    fun assistantMenu(m: MessageEntity) = overlays.menu(
+        null,
+        listOf(
+            MenuItem("重新生成") { engine.regenerate(m.id) },
+            MenuItem("朗读") { app.voice.speak(m.id, m.content) },
+            MenuItem("复制") { copy(m.content) },
+            MenuItem("从这里分支") { engine.branchFrom(m.id) },
+            MenuItem("删除", danger = true) { engine.deleteMessage(m.id) },
+        ),
+    )
+
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            reverseLayout = true,
+            modifier = Modifier
+                .fillMaxSize()
+                .crownScroll(listState, active && overlays.isEmpty, reverse = true),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 34.dp, bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item(key = "input") {
+                InputBar(
+                    busy = busy,
+                    onMic = { Actions.voiceAsk(overlays, perms) },
+                    onKeyboard = { Actions.typeAsk(overlays) },
+                    onPhrases = { Actions.phrases(overlays, s) },
+                    onStop = { engine.stop() },
+                )
+            }
+            val a = ask
+            if (a != null) {
+                item(key = "ask") {
+                    AskPanel(a.question, a.options, onAnswer = { engine.answerAsk(it) }, onType = {
+                        overlays.input(TextRequest(a.question) { t -> if (t.isNotBlank()) engine.answerAsk(t) })
+                    })
+                }
+            } else if (!busy && suggestions.isNotEmpty() && s.agent.followUps) {
+                item(key = "sugg") {
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp), horizontalAlignment = Alignment.End, modifier = Modifier.fillMaxWidth()) {
+                        suggestions.forEach { q -> Pill(q) { engine.send(q) } }
+                    }
+                }
+            }
+            items(messages.asReversed(), key = { it.id }) { m ->
+                if (m.role == "user") {
+                    UserMessage(m) { userMenu(m) }
+                } else {
+                    AssistantMessage(
+                        msg = m,
+                        live = live?.takeIf { it.messageId == m.id },
+                        speaking = speaking == m.id,
+                        onSpeak = { app.voice.toggleSpeak(m.id, m.content) },
+                        onRetry = { engine.regenerate(m.id) },
+                        onLongClick = { assistantMenu(m) },
+                    )
+                }
+            }
+            if (messages.isEmpty()) {
+                item(key = "welcome") { Welcome(s.quickPhrases.take(3)) { engine.send(it) } }
+            }
+            item(key = "header") {
+                Header(
+                    title = session?.title ?: "新对话",
+                    model = s.model,
+                    effort = s.effort.label,
+                    search = s.provider?.let { Caps.nativeSearch(it) } == true && s.search.mode.name != "OFF",
+                ) { QuickSwitch.open(overlays, s) }
+            }
+        }
+        if (!atBottom) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 58.dp)
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xCC2A2E35))
+                    .clickable { scope.launch { listState.animateScrollToItem(0) } },
+                contentAlignment = Alignment.Center,
+            ) { Icon(WIcons.Down, "到底部", Modifier.size(18.dp), tint = p.accent) }
+        }
+    }
+}
+
+@Composable
+private fun Header(title: String, model: String, effort: String, search: Boolean, onClick: () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            listOfNotNull(model.substringAfterLast('/'), "思考$effort", if (search) "联网" else null).joinToString(" · ") + " ▾",
+            fontSize = 10.sp,
+            color = WColors.textDim,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun Welcome(phrases: List<String>, onPick: (String) -> Unit) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Spacer(Modifier.height(4.dp))
+        Box(
+            Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(LocalAccentBrush.current),
+            contentAlignment = Alignment.Center,
+        ) { Icon(WIcons.Spark, null, Modifier.size(22.dp), tint = Color.White) }
+        Text("有什么可以帮你？", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Text("右滑看会话 · 左滑进设置", fontSize = 10.sp, color = WColors.textFaint)
+        phrases.forEach { ph -> Pill(ph) { onPick(ph) } }
+    }
+}
+
+@Composable
+private fun InputBar(busy: Boolean, onMic: () -> Unit, onKeyboard: () -> Unit, onPhrases: () -> Unit, onStop: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (busy) {
+            RoundButton(WIcons.Stop, "停止", size = 48.dp, filled = true, onClick = onStop)
+        } else {
+            RoundButton(WIcons.Keyboard, "打字", size = 38.dp, onClick = onKeyboard)
+            Spacer(Modifier.width(10.dp))
+            Box(
+                Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(LocalAccentBrush.current)
+                    .clickable(onClick = onMic),
+                contentAlignment = Alignment.Center,
+            ) { Icon(WIcons.Mic, "语音", Modifier.size(26.dp), tint = Color.White) }
+            Spacer(Modifier.width(10.dp))
+            RoundButton(WIcons.Bolt, "快捷短语", size = 38.dp, onClick = onPhrases)
+        }
+    }
+}
+
+@Composable
+private fun AskPanel(question: String, options: List<String>, onAnswer: (String) -> Unit, onType: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(question, fontSize = 13.sp, textAlign = TextAlign.Center, color = LocalPalette.current.accent)
+        options.forEach { o -> Pill(o, modifier = Modifier.fillMaxWidth()) { onAnswer(o) } }
+        Pill("自己输入…", modifier = Modifier.fillMaxWidth(), onClick = onType)
+    }
+}

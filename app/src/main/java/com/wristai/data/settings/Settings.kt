@@ -1,0 +1,179 @@
+package com.wristai.data.settings
+
+import androidx.compose.runtime.Immutable
+import kotlinx.serialization.Serializable
+
+/** 接口协议 */
+@Serializable
+enum class Protocol(val label: String) {
+    OPENAI_CHAT("OpenAI Chat"),
+    OPENAI_RESPONSES("OpenAI Responses"),
+    ANTHROPIC("Anthropic Messages"),
+    GEMINI("Gemini"),
+}
+
+/** 厂商：决定思考参数、原生搜索、历史回传等细节的方言 */
+@Serializable
+enum class Vendor(val label: String) {
+    DEEPSEEK("DeepSeek"),
+    OPENAI("OpenAI"),
+    ANTHROPIC("Claude"),
+    GEMINI("Gemini"),
+    QWEN("通义千问"),
+    KIMI("Kimi"),
+    GLM("智谱 GLM"),
+    DOUBAO("豆包·火山方舟"),
+    SILICONFLOW("硅基流动"),
+    OPENROUTER("OpenRouter"),
+    CUSTOM("自定义"),
+}
+
+@Serializable
+enum class Effort(val label: String) {
+    DEFAULT("默认"),
+    OFF("关闭"),
+    LOW("低"),
+    MEDIUM("中"),
+    HIGH("高"),
+    MAX("最大"),
+}
+
+@Immutable
+@Serializable
+data class ProviderConfig(
+    val id: String,
+    val name: String,
+    val vendor: Vendor,
+    val protocol: Protocol,
+    val baseUrl: String,
+    val apiKey: String = "",
+    val models: List<String> = emptyList(),
+    val enabled: Boolean = true,
+)
+
+/** 联网搜索模式 */
+@Serializable
+enum class SearchMode(val label: String) {
+    OFF("关闭"),
+    AUTO("自动"),
+    NATIVE("仅原生"),
+    CLIENT("仅第三方"),
+}
+
+@Serializable
+enum class SearchEngine(val label: String, val needsKey: Boolean, val defaultUrl: String) {
+    BOCHA("博查", true, "https://api.bochaai.com/v1/web-search"),
+    TAVILY("Tavily", true, "https://api.tavily.com/search"),
+    EXA("Exa", true, "https://api.exa.ai/search"),
+    JINA("Jina", true, "https://s.jina.ai/"),
+    SEARXNG("SearXNG", false, ""),
+}
+
+@Immutable
+@Serializable
+data class SearchSettings(
+    val mode: SearchMode = SearchMode.AUTO,
+    val engine: SearchEngine = SearchEngine.BOCHA,
+    /** 每个第三方搜索引擎各自的 Key / 地址 */
+    val keys: Map<String, String> = emptyMap(),
+    val urls: Map<String, String> = emptyMap(),
+    val maxResults: Int = 5,
+)
+
+@Immutable
+@Serializable
+data class AgentSettings(
+    val followUps: Boolean = true,
+    val autoTitle: Boolean = true,
+    val compress: Boolean = true,
+    /** 历史估算 token 超过该值时压缩 */
+    val compressAt: Int = 8000,
+    /** 压缩时保留的最近消息条数 */
+    val keepRecent: Int = 6,
+    val memory: Boolean = true,
+    /** 每轮结束后自动提取值得记住的信息（多一次辅助调用） */
+    val autoMemory: Boolean = false,
+    val runJs: Boolean = true,
+    val fetchUrl: Boolean = true,
+    val time: Boolean = true,
+    val device: Boolean = true,
+    val weather: Boolean = true,
+    val askUser: Boolean = true,
+    val calendar: Boolean = false,
+    val maxToolRounds: Int = 8,
+    val weatherCity: String = "",
+    /** 单次请求最多带的历史消息条数 */
+    val historyLimit: Int = 40,
+    val maxOutputTokens: Int = 4096,
+)
+
+@Immutable
+@Serializable
+data class Persona(
+    val id: String,
+    val name: String,
+    val prompt: String,
+)
+
+/** 语音平台：识别 / 朗读各选一个，凭据按平台分开保存 */
+@Immutable
+@Serializable
+data class VoiceSettings(
+    val stt: String = "siliconflow",
+    val tts: String = "system",
+    /** 平台 id -> 字段名 -> 值 */
+    val creds: Map<String, Map<String, String>> = emptyMap(),
+    val autoRead: Boolean = false,
+    val sendAfterStt: Boolean = false,
+    /** 打开 App / 新对话时自动开始录音 */
+    val autoListen: Boolean = false,
+    val speed: Float = 1.0f,
+)
+
+@Immutable
+@Serializable
+data class UiSettings(
+    val palette: Int = 0,
+    val fontScale: Float = 1.0f,
+    val bubbles: Boolean = true,
+    /** 表冠灵敏度 0 慢 / 1 中 / 2 快 */
+    val crownSpeed: Int = 1,
+    val crownReverse: Boolean = false,
+    val showTime: Boolean = true,
+    val keepScreenOn: Boolean = true,
+    /** 生成 / 朗读期间允许息屏后继续（前台服务 + 唤醒锁，较耗电） */
+    val backgroundWork: Boolean = true,
+    val haptics: Boolean = true,
+    val showReasoning: Boolean = true,
+    val showUsage: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class AppSettings(
+    val providers: List<ProviderConfig> = Presets.defaultProviders(),
+    val providerId: String = "deepseek",
+    val model: String = "deepseek-flash",
+    /** 辅助模型：标题、追问、压缩、记忆提取。为空则用主模型 */
+    val auxProviderId: String = "",
+    val auxModel: String = "",
+    val effort: Effort = Effort.LOW,
+    val search: SearchSettings = SearchSettings(),
+    val agent: AgentSettings = AgentSettings(),
+    val personas: List<Persona> = Presets.defaultPersonas(),
+    val personaId: String = "watch",
+    val quickPhrases: List<String> = Presets.defaultPhrases(),
+    val voice: VoiceSettings = VoiceSettings(),
+    val ui: UiSettings = UiSettings(),
+    val lastSessionId: Long = 0,
+) {
+    val provider: ProviderConfig? get() = providers.firstOrNull { it.id == providerId }
+    val persona: Persona get() = personas.firstOrNull { it.id == personaId } ?: personas.firstOrNull() ?: Presets.defaultPersonas()[0]
+
+    fun auxTarget(): Pair<ProviderConfig, String>? {
+        val aux = providers.firstOrNull { it.id == auxProviderId && it.apiKey.isNotBlank() }
+        if (aux != null && auxModel.isNotBlank()) return aux to auxModel
+        val p = provider ?: return null
+        return p to model
+    }
+}

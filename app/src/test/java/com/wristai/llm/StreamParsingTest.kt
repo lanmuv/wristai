@@ -1,0 +1,194 @@
+package com.wristai.llm
+
+import com.wristai.data.settings.Effort
+import com.wristai.data.settings.Protocol
+import com.wristai.data.settings.ProviderConfig
+import com.wristai.data.settings.Vendor
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/** 用 MockWebServer 回放各协议的 SSE 流，验证解析出的事件与回传内容 */
+class StreamParsingTest {
+    private lateinit var server: MockWebServer
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+    }
+
+    @After
+    fun tearDown() = server.shutdown()
+
+    private fun provider(vendor: Vendor, protocol: Protocol, path: String = "") =
+        ProviderConfig("t", "test", vendor, protocol, server.url(path).toString(), apiKey = "k")
+
+    private fun sse(vararg events: String) = MockResponse()
+        .setHeader("Content-Type", "text/event-stream")
+        .setBody(events.joinToString("") { "$it\n\n" })
+
+    private fun run(req: LlmRequest): List<LlmEvent> = runBlocking { LlmClient.stream(req).toList() }
+
+    @Test
+    fun anthropicDeepSeekWithSearchThinkingAndTool() {
+        server.enqueue(
+            sse(
+                """event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}""",
+                """data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}""",
+                """data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"想一想"}}""",
+                """data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG"}}""",
+                """data: {"type":"content_block_stop","index":0}""",
+                """data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srv1","name":"web_search"}}""",
+                """data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"杭州"}}""",
+                """data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"天气\"}"}}""",
+                """data: {"type":"content_block_stop","index":1}""",
+                """data: {"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv1","content":[{"type":"web_search_result","url":"https://a.com/x","title":"A"}]}}""",
+                """data: {"type":"content_block_stop","index":2}""",
+                """data: {"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}}""",
+                """data: {"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"晴，"}}""",
+                """data: {"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"25度"}}""",
+                """data: {"type":"content_block_stop","index":3}""",
+                """data: {"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"tu1","name":"run_js","input":{}}}""",
+                """data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"code\":"}}""",
+                """data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"\"1+1\"}"}}""",
+                """data: {"type":"content_block_stop","index":4}""",
+                """data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}""",
+                """data: {"type":"message_stop"}""",
+            ),
+        )
+        val p = provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC, "/anthropic")
+        val events = run(LlmRequest(p, "deepseek-flash", "sys", listOf(HistMsg("user", "天气")), nativeSearch = true, effort = Effort.LOW))
+
+        val text = events.filterIsInstance<LlmEvent.Text>().joinToString("") { it.text }
+        assertEquals("晴，25度", text)
+        assertEquals("想一想", events.filterIsInstance<LlmEvent.Reasoning>().joinToString("") { it.text })
+        assertEquals("杭州天气", events.filterIsInstance<LlmEvent.SearchQuery>().single().query)
+        assertEquals("https://a.com/x", events.filterIsInstance<LlmEvent.Sources>().single().sources.single().url)
+        val call = events.filterIsInstance<LlmEvent.ToolCall>().single()
+        assertEquals("tu1", call.id)
+        assertEquals("""{"code":"1+1"}""", call.args)
+        assertEquals(LlmEvent.Usage(120, 42), events.filterIsInstance<LlmEvent.Usage>().single())
+
+        val done = events.last() as LlmEvent.Completed
+        assertEquals("tool_use", done.stopReason)
+        val blocks = (done.raw as JsonArray).map { (it as JsonObject).str("type") }
+        // DeepSeek 不回传服务端搜索块；thinking 必须带签名
+        assertEquals(listOf("thinking", "text", "tool_use"), blocks)
+        assertEquals("SIG", (done.raw[0] as JsonObject).str("signature"))
+
+        // 请求体：DeepSeek 原生搜索 + 思考预算
+        val recorded = server.takeRequest()
+        assertEquals("/anthropic/v1/messages", recorded.path)
+        assertEquals("k", recorded.getHeader("x-api-key"))
+        val body = parseObj(recorded.body.readUtf8())!!
+        val tools = body.arr("tools")!!.objects()
+        assertTrue(tools.any { it.str("type") == "web_search_20250305" })
+        assertEquals("enabled", body.obj("thinking")!!.str("type"))
+        assertEquals("low", body.obj("output_config")!!.str("effort"))
+    }
+
+    @Test
+    fun openAiChatDeepSeekReasoningAndToolCalls() {
+        server.enqueue(
+            sse(
+                """data: {"choices":[{"delta":{"reasoning_content":"先算"}}]}""",
+                """data: {"choices":[{"delta":{"content":"好的"}}]}""",
+                """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"run_js","arguments":"{\"co"}}]}}]}""",
+                """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"de\":\"2*3\"}"}}]}}]}""",
+                """data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""",
+                """data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}""",
+                "data: [DONE]",
+            ),
+        )
+        val p = provider(Vendor.DEEPSEEK, Protocol.OPENAI_CHAT)
+        val tool = ToolSpec("run_js", "js", JsonObject(emptyMap()))
+        val events = run(
+            LlmRequest(
+                p, "deepseek-flash", "sys",
+                listOf(HistMsg("user", "q"), HistMsg("assistant", "a", reasoning = "旧思考"), HistMsg("user", "q2")),
+                tools = listOf(tool), effort = Effort.OFF,
+            ),
+        )
+        val call = events.filterIsInstance<LlmEvent.ToolCall>().single()
+        assertEquals("""{"code":"2*3"}""", call.args)
+        val done = events.last() as LlmEvent.Completed
+        val raw = done.raw as JsonObject
+        assertEquals("先算", raw.str("reasoning_content"))
+        assertEquals("c1", raw.arr("tool_calls")!!.objects().single().str("id"))
+        assertEquals(LlmEvent.Usage(10, 5), events.filterIsInstance<LlmEvent.Usage>().single())
+
+        val body = parseObj(server.takeRequest().body.readUtf8())!!
+        assertEquals("disabled", body.obj("thinking")!!.str("type"))
+        // 带工具时历史 assistant 必须回传 reasoning_content
+        val hist = body.arr("messages")!!.objects().first { it.str("role") == "assistant" }
+        assertEquals("旧思考", hist.str("reasoning_content"))
+    }
+
+    @Test
+    fun responsesFunctionCallAndCitations() {
+        server.enqueue(
+            sse(
+                """event: response.output_item.added
+data: {"type":"response.output_item.added","item":{"type":"web_search_call"}}""",
+                """data: {"type":"response.output_item.done","item":{"type":"web_search_call","action":{"query":"news"}}}""",
+                """data: {"type":"response.output_text.delta","delta":"Hi"}""",
+                """data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"Hi","annotations":[{"type":"url_citation","url":"https://n.com","title":"N"}]}]}}""",
+                """data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_9","name":"get_current_time","arguments":"{}"}}""",
+                """data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":3}}}""",
+            ),
+        )
+        val p = provider(Vendor.OPENAI, Protocol.OPENAI_RESPONSES)
+        val events = run(LlmRequest(p, "gpt-5-mini", "sys", listOf(HistMsg("user", "q")), nativeSearch = true))
+        assertEquals("news", events.filterIsInstance<LlmEvent.SearchQuery>().single().query)
+        assertEquals("https://n.com", events.filterIsInstance<LlmEvent.Sources>().single().sources.single().url)
+        assertEquals("call_9", events.filterIsInstance<LlmEvent.ToolCall>().single().id)
+        val raw = (events.last() as LlmEvent.Completed).raw.jsonArray
+        assertEquals(2, raw.size)
+        assertTrue(raw.none { it.jsonObject.containsKey("id") })
+        val body = parseObj(server.takeRequest().body.readUtf8())!!
+        assertTrue(body.arr("tools")!!.objects().any { it.str("type") == "web_search" })
+    }
+
+    @Test
+    fun geminiThoughtsFunctionCallSignature() {
+        server.enqueue(
+            sse(
+                """data: {"candidates":[{"content":{"parts":[{"text":"思考中","thought":true}]}}]}""",
+                """data: {"candidates":[{"content":{"parts":[{"text":"答"}]}}]}""",
+                """data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_weather","args":{"city":"杭州"}},"thoughtSignature":"ts"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4}}""",
+            ),
+        )
+        val p = provider(Vendor.GEMINI, Protocol.GEMINI)
+        val events = run(LlmRequest(p, "gemini-2.5-flash", "sys", listOf(HistMsg("user", "q"))))
+        assertEquals("思考中", events.filterIsInstance<LlmEvent.Reasoning>().single().text)
+        val call = events.filterIsInstance<LlmEvent.ToolCall>().single()
+        assertEquals("get_weather", call.name)
+        assertTrue(call.args.contains("杭州"))
+        val raw = (events.last() as LlmEvent.Completed).raw.jsonObject
+        val parts = raw.arr("parts")!!.objects()
+        assertEquals("答", parts[0].str("text"))
+        assertEquals("ts", parts[1].str("thoughtSignature"))
+    }
+
+    @Test
+    fun httpErrorIsReadable() {
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"message":"Invalid API key"}}"""))
+        val p = provider(Vendor.DEEPSEEK, Protocol.OPENAI_CHAT)
+        val e = runCatching { run(LlmRequest(p, "m", "", listOf(HistMsg("user", "q")))) }.exceptionOrNull()
+        assertTrue(e is LlmException)
+        assertTrue(e!!.message!!.contains("Invalid API key"))
+        assertTrue(e.message!!.contains("401"))
+    }
+}

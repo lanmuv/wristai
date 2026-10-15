@@ -1,0 +1,57 @@
+package com.wristai.llm
+
+import com.wristai.data.settings.Effort
+import com.wristai.data.settings.ProviderConfig
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+
+/** 已完成的历史消息（跨轮只传文本；DeepSeek 带工具时还需回传思考内容） */
+data class HistMsg(val role: String, val text: String, val reasoning: String = "")
+
+/** 本轮工具循环中产生的条目，原样回传给同一个协议 */
+sealed interface TurnItem {
+    /** 协议原生格式的 assistant 消息 / 输出项 */
+    data class Assistant(val raw: JsonElement) : TurnItem
+    data class ToolResults(val results: List<ToolResult>) : TurnItem
+}
+
+data class ToolResult(val callId: String, val name: String, val content: String, val isError: Boolean = false)
+
+/** 客户端工具定义（JSON Schema 参数） */
+data class ToolSpec(val name: String, val description: String, val parameters: JsonObject)
+
+data class LlmRequest(
+    val provider: ProviderConfig,
+    val model: String,
+    val system: String,
+    val history: List<HistMsg>,
+    val turn: List<TurnItem> = emptyList(),
+    val tools: List<ToolSpec> = emptyList(),
+    val effort: Effort = Effort.DEFAULT,
+    val nativeSearch: Boolean = false,
+    val maxTokens: Int = 4096,
+)
+
+@Serializable
+data class Source(val title: String, val url: String)
+
+sealed interface LlmEvent {
+    data class Reasoning(val text: String) : LlmEvent
+    data class Text(val text: String) : LlmEvent
+    /** 原生（服务端）搜索开始；query 可能稍后才知道 */
+    data class SearchStarted(val query: String = "") : LlmEvent
+    data class SearchQuery(val query: String) : LlmEvent
+    data class Sources(val sources: List<Source>) : LlmEvent
+    data class ToolCall(val id: String, val name: String, val args: String) : LlmEvent
+    data class Usage(val input: Int, val output: Int) : LlmEvent
+    /** 本次请求结束：raw 为协议原生的 assistant 内容，供工具循环回传 */
+    data class Completed(val raw: JsonElement, val stopReason: String) : LlmEvent
+}
+
+class LlmException(
+    message: String,
+    val httpCode: Int = 0,
+    /** 网络错误 / 429 / 5xx 可以重试 */
+    val retryable: Boolean = false,
+) : Exception(message)

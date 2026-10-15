@@ -1,0 +1,631 @@
+package com.wristai.agent
+
+import android.os.SystemClock
+import android.util.Log
+import androidx.compose.runtime.Immutable
+import com.wristai.WristApp
+import com.wristai.data.db.MessageEntity
+import com.wristai.data.db.MsgStatus
+import com.wristai.data.db.SessionEntity
+import com.wristai.data.settings.AppSettings
+import com.wristai.data.settings.Effort
+import com.wristai.data.settings.ProviderConfig
+import com.wristai.data.settings.SearchMode
+import com.wristai.data.settings.Vendor
+import com.wristai.llm.Caps
+import com.wristai.llm.HistMsg
+import com.wristai.llm.Http
+import com.wristai.llm.LlmClient
+import com.wristai.llm.LlmEvent
+import com.wristai.llm.LlmException
+import com.wristai.llm.LlmRequest
+import com.wristai.llm.Source
+import com.wristai.llm.ToolResult
+import com.wristai.llm.TurnItem
+import com.wristai.llm.parseArgs
+import com.wristai.search.SearchClient
+import com.wristai.service.WorkService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+
+/** 正在生成中的回答（只在内存里，完成后落库） */
+@Immutable
+data class LiveState(
+    val sessionId: Long,
+    val messageId: Long,
+    val content: String = "",
+    val reasoning: String = "",
+    val reasoningMs: Long = 0,
+    val thinking: Boolean = false,
+    val steps: List<Step> = emptyList(),
+    val sources: List<Source> = emptyList(),
+    /** 状态提示：思考中 / 搜索中 / 调用工具… */
+    val phase: String = "",
+)
+
+/** ask_user 工具发起的提问 */
+class AskRequest(val question: String, val options: List<String>, val answer: CompletableDeferred<String>)
+
+class ChatEngine(private val app: WristApp) {
+    private val db = app.db
+    private val settings get() = app.settings
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    /** 当前打开的会话；0 表示还没发过消息的新对话 */
+    private val _sessionId = MutableStateFlow(0L)
+    val sessionId: StateFlow<Long> = _sessionId.asStateFlow()
+
+    private val _live = MutableStateFlow<LiveState?>(null)
+    val live: StateFlow<LiveState?> = _live.asStateFlow()
+
+    private val _ask = MutableStateFlow<AskRequest?>(null)
+    val ask: StateFlow<AskRequest?> = _ask.asStateFlow()
+
+    private val _busy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+
+    /** 短提示（Toast 风格） */
+    private val _notice = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val notice = _notice.asSharedFlow()
+
+    /** 回答完成（用于自动朗读 / 震动） */
+    private val _finished = MutableSharedFlow<MessageEntity>(extraBufferCapacity = 2)
+    val finished = _finished.asSharedFlow()
+
+    private var job: Job? = null
+
+    init {
+        scope.launch {
+            db.messages().markInterrupted()
+            val last = settings.current.lastSessionId
+            if (last > 0 && db.sessions().get(last) != null) _sessionId.value = last
+        }
+    }
+
+    fun notify(msg: String) {
+        _notice.tryEmit(msg)
+    }
+
+    // ---------------------------------------------------------------- 会话
+
+    fun openSession(id: Long) {
+        _sessionId.value = id
+        settings.update { it.copy(lastSessionId = id) }
+    }
+
+    fun newSession() {
+        if (_busy.value) stop()
+        _sessionId.value = 0
+        settings.update { it.copy(lastSessionId = 0) }
+    }
+
+    fun rename(id: Long, title: String) = scope.launch {
+        db.sessions().rename(id, title.trim().ifBlank { "新对话" }.take(40), locked = true)
+    }
+
+    fun setStarred(id: Long, starred: Boolean) = scope.launch { db.sessions().setStarred(id, starred) }
+
+    fun deleteSession(id: Long) = scope.launch {
+        if (_live.value?.sessionId == id) stop()
+        db.sessions().delete(id)
+        if (_sessionId.value == id) newSession()
+    }
+
+    fun deleteUnstarred() = scope.launch {
+        stop()
+        db.sessions().deleteUnstarred()
+        if (_sessionId.value != 0L && db.sessions().get(_sessionId.value) == null) newSession()
+    }
+
+    // ---------------------------------------------------------------- 对话
+
+    fun send(text: String) {
+        val t = text.trim()
+        if (t.isEmpty() || _busy.value) return
+        start {
+            var sid = _sessionId.value
+            if (sid == 0L || db.sessions().get(sid) == null) {
+                sid = db.sessions().insert(SessionEntity(title = t.take(16)))
+                openSession(sid)
+            }
+            db.messages().insert(MessageEntity(sessionId = sid, role = "user", content = t))
+            db.sessions().setSuggestions(sid, "")
+            db.sessions().touch(sid)
+            sid
+        }
+    }
+
+    /** 重新生成某条回答（删掉它和之后的消息） */
+    fun regenerate(assistantMsgId: Long) {
+        if (_busy.value) return
+        start {
+            val m = db.messages().get(assistantMsgId) ?: return@start null
+            db.messages().deleteFrom(m.sessionId, m.id)
+            m.sessionId
+        }
+    }
+
+    /** 修改一条用户消息并从那里重新开始 */
+    fun editAndResend(userMsgId: Long, newText: String) {
+        if (_busy.value || newText.isBlank()) return
+        start {
+            val m = db.messages().get(userMsgId) ?: return@start null
+            db.messages().deleteFrom(m.sessionId, m.id)
+            db.messages().insert(MessageEntity(sessionId = m.sessionId, role = "user", content = newText.trim()))
+            m.sessionId
+        }
+    }
+
+    fun deleteMessage(id: Long) = scope.launch { db.messages().delete(id) }
+
+    /** 从某条消息处复制出一个新会话 */
+    fun branchFrom(msgId: Long) = scope.launch {
+        val m = db.messages().get(msgId) ?: return@launch
+        val src = db.sessions().get(m.sessionId) ?: return@launch
+        val newId = db.sessions().insert(SessionEntity(title = "${src.title}（分支）".take(40)))
+        db.messages().insertAll(
+            db.messages().list(m.sessionId).filter { it.id <= msgId && it.status != MsgStatus.STREAMING }
+                .map { it.copy(id = 0, sessionId = newId) },
+        )
+        openSession(newId)
+        notify("已创建分支会话")
+    }
+
+    fun stop() {
+        _ask.value?.answer?.cancel()
+        _ask.value = null
+        job?.cancel()
+    }
+
+    fun answerAsk(text: String) {
+        val a = _ask.value ?: return
+        _ask.value = null
+        a.answer.complete(text)
+    }
+
+    /** 手动压缩当前会话上下文 */
+    fun compressNow() {
+        val sid = _sessionId.value
+        if (sid == 0L || _busy.value) return
+        scope.launch {
+            _busy.value = true
+            try {
+                val ok = compress(sid, force = true)
+                notify(if (ok) "上下文已压缩" else "消息太少，无需压缩")
+            } catch (e: Exception) {
+                notify("压缩失败：${e.message}")
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    /** prepare 返回要生成回答的会话 id（null 表示放弃） */
+    private fun start(prepare: suspend () -> Long?) {
+        _busy.value = true
+        job = scope.launch {
+            val sid = try {
+                prepare()
+            } catch (e: Exception) {
+                null
+            }
+            if (sid == null) {
+                _busy.value = false
+                return@launch
+            }
+            generate(sid)
+        }
+    }
+
+    // ---------------------------------------------------------------- 生成
+
+    private suspend fun generate(sid: Long) {
+        val s = settings.current
+        val provider = s.provider
+        val asstId = db.messages().insert(
+            MessageEntity(sessionId = sid, role = "assistant", content = "", status = MsgStatus.STREAMING, model = s.model),
+        )
+        val acc = Accumulator(sid, asstId)
+        _live.value = LiveState(sid, asstId, phase = "连接中…")
+        if (s.ui.backgroundWork) WorkService.start(app)
+        var finalMsg: MessageEntity? = null
+        try {
+            if (provider == null) throw LlmException("请先在 设置 → 模型服务 里添加并选择一个服务商")
+            if (s.agent.compress) {
+                runCatching { compress(sid, force = false) }.onFailure { Log.w(TAG, "压缩失败", it) }
+            }
+            val session = db.sessions().get(sid) ?: throw LlmException("会话已被删除")
+            val history = buildHistory(sid, asstId, session, s)
+
+            val nativeOk = Caps.nativeSearch(provider)
+            val mode = s.search.mode
+            val useNative = nativeOk && (mode == SearchMode.AUTO || mode == SearchMode.NATIVE)
+            val useClient = SearchClient.configured(s.search) &&
+                (mode == SearchMode.CLIENT || (mode == SearchMode.AUTO && !nativeOk))
+            var tools = ToolRegistry.enabled(s, useClient)
+            val searchName = when {
+                useNative -> Caps.nativeSearchName(provider)
+                useClient -> s.search.engine.label
+                else -> null
+            }
+            val system = Prompts.system(s, session.summary, db.memories().all(), tools, searchName)
+            val ctx = ToolContext(app, s, db.memories()) { q, opts -> askUser(q, opts) }
+
+            val turn = mutableListOf<TurnItem>()
+            var round = 0
+            while (true) {
+                val req = LlmRequest(
+                    provider = provider,
+                    model = s.model,
+                    system = system,
+                    history = history,
+                    turn = turn.toList(),
+                    tools = tools.map { it.spec() },
+                    effort = s.effort,
+                    nativeSearch = useNative,
+                    maxTokens = s.agent.maxOutputTokens,
+                )
+                val result = streamWithRetry(req, acc)
+                if (result.calls.isEmpty() && result.stop != "pause_turn") break
+                turn += TurnItem.Assistant(result.raw)
+                if (result.calls.isEmpty()) continue // pause_turn：服务端搜索未完，原样续上
+
+                val outputs = result.calls.map { call -> runTool(call, tools, ctx, acc) }
+                turn += TurnItem.ToolResults(outputs)
+                round++
+                // 达到轮数上限：最后一轮不再提供工具，逼模型给出答案
+                if (round >= s.agent.maxToolRounds) tools = emptyList()
+                acc.phase = "思考中…"
+                acc.publish(force = true)
+            }
+            if (acc.content.isBlank()) throw LlmException("模型没有返回内容")
+            finalMsg = acc.toEntity(MsgStatus.DONE)
+        } catch (e: CancellationException) {
+            finalMsg = acc.toEntity(MsgStatus.STOPPED)
+        } catch (e: Exception) {
+            Log.e(TAG, "生成失败", e)
+            finalMsg = acc.toEntity(MsgStatus.ERROR, error = e.message ?: e.javaClass.simpleName)
+        } finally {
+            withContext(NonCancellable) {
+                finalMsg?.let { db.messages().update(it) }
+                db.sessions().touch(sid)
+                _live.value = null
+                _ask.value = null
+                _busy.value = false
+                WorkService.stop(app)
+            }
+        }
+        val done = finalMsg ?: return
+        if (done.status == MsgStatus.DONE) {
+            _finished.tryEmit(done)
+            launchPostTasks(sid, done)
+        }
+    }
+
+    private suspend fun buildHistory(sid: Long, asstId: Long, session: SessionEntity, s: AppSettings): List<HistMsg> {
+        return db.messages().list(sid)
+            .asSequence()
+            .filter { it.id != asstId && it.id > session.summarizedUpTo }
+            .filter { it.content.isNotBlank() && (it.status == MsgStatus.DONE || it.status == MsgStatus.STOPPED) }
+            .map { HistMsg(it.role, it.content, it.reasoning) }
+            .toList()
+            .takeLast(s.agent.historyLimit.coerceAtLeast(2))
+            .dropWhile { it.role != "user" }
+    }
+
+    private class RoundResult(val calls: List<LlmEvent.ToolCall>, val raw: kotlinx.serialization.json.JsonElement, val stop: String)
+
+    /** 一次模型请求；在还没收到任何内容前遇到可重试错误时自动重试两次 */
+    private suspend fun streamWithRetry(req: LlmRequest, acc: Accumulator): RoundResult {
+        var attempt = 0
+        while (true) {
+            val before = acc.mark()
+            try {
+                return streamOnce(req, acc)
+            } catch (e: LlmException) {
+                if (!e.retryable || attempt >= 2 || acc.mark() != before) throw e
+                attempt++
+                acc.phase = "网络不稳定，重试第 $attempt 次…"
+                acc.publish(force = true)
+                delay(1500L * attempt)
+            }
+        }
+    }
+
+    private suspend fun streamOnce(req: LlmRequest, acc: Accumulator): RoundResult {
+        val calls = mutableListOf<LlmEvent.ToolCall>()
+        var raw: kotlinx.serialization.json.JsonElement = kotlinx.serialization.json.JsonNull
+        var stop = "stop"
+        acc.phase = if (req.effort == Effort.OFF) "生成中…" else "思考中…"
+        acc.publish(force = true)
+        LlmClient.stream(req).collect { ev ->
+            when (ev) {
+                is LlmEvent.Reasoning -> acc.onReasoning(ev.text)
+                is LlmEvent.Text -> acc.onText(ev.text)
+                is LlmEvent.SearchStarted -> acc.onSearch(ev.query)
+                is LlmEvent.SearchQuery -> acc.onSearchQuery(ev.query)
+                is LlmEvent.Sources -> acc.addSources(ev.sources)
+                is LlmEvent.ToolCall -> calls += ev
+                is LlmEvent.Usage -> acc.addUsage(ev.input, ev.output)
+                is LlmEvent.Completed -> {
+                    raw = ev.raw
+                    stop = ev.stopReason
+                }
+            }
+        }
+        acc.publish(force = true)
+        return RoundResult(calls, raw, stop)
+    }
+
+    private suspend fun runTool(
+        call: LlmEvent.ToolCall,
+        tools: List<AgentTool>,
+        ctx: ToolContext,
+        acc: Accumulator,
+    ): ToolResult {
+        // Kimi 内置联网：把参数原样回传即可，由服务端执行搜索
+        if (call.name.startsWith("$")) return ToolResult(call.id, call.name, call.args)
+        val tool = tools.firstOrNull { it.name == call.name }
+            ?: ToolRegistry.enabled(ctx.settings, true).firstOrNull { it.name == call.name }
+        val args = parseArgs(call.args)
+        if (tool == null) {
+            acc.addStep(Step("tool", call.name, call.name, "未知工具", isError = true))
+            return ToolResult(call.id, call.name, "错误：没有名为 ${call.name} 的工具", isError = true)
+        }
+        val kind = if (tool.name == "web_search") "search" else "tool"
+        val title = runCatching { tool.title(args) }.getOrDefault(tool.label)
+        acc.phase = "$title…"
+        val stepIndex = acc.addStep(Step(kind, tool.name, title, "进行中…"))
+        val out = try {
+            tool.run(args, ctx)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ToolOutput("工具出错：${e.message ?: e.javaClass.simpleName}", isError = true, summary = e.message.orEmpty().take(40))
+        }
+        acc.updateStep(stepIndex, Step(kind, tool.name, title, out.summary.ifBlank { if (out.isError) "失败" else "完成" }, out.isError))
+        if (out.sources.isNotEmpty() && kind == "search") acc.addSources(out.sources)
+        return ToolResult(call.id, call.name, out.content, out.isError)
+    }
+
+    private suspend fun askUser(question: String, options: List<String>): String {
+        val d = CompletableDeferred<String>()
+        _ask.value = AskRequest(question, options, d)
+        _live.value = _live.value?.copy(phase = "等你回答…")
+        return try {
+            d.await()
+        } finally {
+            if (_ask.value?.answer === d) _ask.value = null
+        }
+    }
+
+    // ---------------------------------------------------------------- 辅助任务
+
+    private var postJob: Job? = null
+
+    private fun launchPostTasks(sid: Long, answer: MessageEntity) {
+        val s = settings.current
+        val (p, model) = s.auxTarget() ?: return
+        postJob = scope.launch {
+            val msgs = db.messages().list(sid).filter { it.status == MsgStatus.DONE && it.content.isNotBlank() }
+            val lastUser = msgs.lastOrNull { it.role == "user" && it.id < answer.id }?.content.orEmpty()
+            val exchange = "用户：${lastUser.take(1500)}\n\n助手：${answer.content.take(2500)}"
+
+            val session = db.sessions().get(sid)
+            if (s.agent.autoTitle && session != null && !session.titleLocked && msgs.count { it.role == "assistant" } == 1) {
+                runCatching {
+                    val title = aux(p, model, Prompts.TITLE, exchange, 40)
+                        .lineSequence().firstOrNull().orEmpty().trim().trim('"', '“', '”', '《', '》', '。').take(20)
+                    if (title.isNotBlank()) db.sessions().rename(sid, title, locked = false)
+                }.onFailure { Log.w(TAG, "标题生成失败", it) }
+            }
+            if (s.agent.followUps) {
+                runCatching {
+                    val lines = aux(p, model, Prompts.FOLLOW_UPS, exchange, 120).lines()
+                        .map { it.trim().trimStart('-', '•', '*', ' ').replace(Regex("^\\d+[.、)]\\s*"), "") }
+                        .filter { it.length in 2..30 }
+                        .take(3)
+                    if (lines.isNotEmpty() && db.sessions().get(sid) != null) {
+                        db.sessions().setSuggestions(sid, Http.json.encodeToString(ListSerializer(String.serializer()), lines))
+                    }
+                }.onFailure { Log.w(TAG, "追问建议失败", it) }
+            }
+            if (s.agent.memory && s.agent.autoMemory) {
+                runCatching {
+                    val existing = db.memories().all().joinToString("\n") { "- ${it.text}" }.ifBlank { "（暂无）" }
+                    val out = aux(p, model, Prompts.MEMORY_EXTRACT, "已有记忆：\n$existing\n\n本轮对话：\n$exchange", 200)
+                    out.lines().map { it.trim().trimStart('-', '•', '*', ' ') }
+                        .filter { it.isNotBlank() && it != "无" && it.length <= 60 }
+                        .take(3)
+                        .forEach { db.memories().insert(com.wristai.data.db.MemoryEntity(text = it)) }
+                }.onFailure { Log.w(TAG, "记忆提取失败", it) }
+            }
+        }
+    }
+
+    /** 辅助调用：关闭思考、不带工具、不联网 */
+    private suspend fun aux(p: ProviderConfig, model: String, instruction: String, content: String, maxTokens: Int): String {
+        val fastOff = p.vendor in setOf(Vendor.DEEPSEEK, Vendor.QWEN, Vendor.GLM, Vendor.SILICONFLOW, Vendor.DOUBAO, Vendor.KIMI)
+        return LlmClient.complete(
+            LlmRequest(
+                provider = p,
+                model = model,
+                system = instruction,
+                history = listOf(HistMsg("user", content)),
+                effort = if (fastOff) Effort.OFF else Effort.DEFAULT,
+                maxTokens = maxTokens,
+            ),
+        )
+    }
+
+    /** 估算 token：中文约 1 字 1 token，英文约 4 字符 1 token，这里统一按 0.75 粗算 */
+    private fun estimateTokens(text: String) = (text.length * 0.75).toInt()
+
+    private suspend fun compress(sid: Long, force: Boolean): Boolean {
+        val s = settings.current
+        val session = db.sessions().get(sid) ?: return false
+        val msgs = db.messages().list(sid).filter {
+            it.id > session.summarizedUpTo && it.content.isNotBlank() && it.status != MsgStatus.STREAMING
+        }
+        val total = estimateTokens(session.summary) + msgs.sumOf { estimateTokens(it.content) }
+        if (!force && total < s.agent.compressAt) return false
+        val keep = s.agent.keepRecent.coerceAtLeast(2)
+        if (msgs.size <= keep) return false
+        val old = msgs.dropLast(keep)
+        val (p, model) = s.auxTarget() ?: return false
+        _live.value = _live.value?.copy(phase = "压缩上下文…")
+        val text = buildString {
+            if (session.summary.isNotBlank()) append("【之前的摘要】\n").append(session.summary).append("\n\n")
+            old.forEach { append(if (it.role == "user") "用户：" else "助手：").append(it.content.take(2000)).append("\n\n") }
+        }
+        val summary = aux(p, model, Prompts.COMPRESS, text, 600)
+        if (summary.isBlank()) return false
+        db.sessions().setSummary(sid, summary, old.last().id)
+        return true
+    }
+
+    // ---------------------------------------------------------------- 流式累积
+
+    /** 累积一次回答的全部内容，按节流频率推送到 live，并定期落库防止进程被杀丢失 */
+    private inner class Accumulator(private val sid: Long, private val msgId: Long) {
+        val content = StringBuilder()
+        val reasoning = StringBuilder()
+        private val steps = mutableListOf<Step>()
+        private val sources = LinkedHashMap<String, Source>()
+        private var thinkStart = 0L
+        private var thinkMs = 0L
+        private var thinking = false
+        private var inTokens = 0
+        private var outTokens = 0
+        var phase = ""
+        private var lastPublish = 0L
+        private var lastSave = SystemClock.elapsedRealtime()
+
+        fun mark(): Int = content.length + reasoning.length + steps.size
+
+        fun onReasoning(t: String) {
+            if (!thinking) {
+                thinking = true
+                thinkStart = SystemClock.elapsedRealtime()
+            }
+            reasoning.append(t)
+            phase = "思考中…"
+            publish()
+        }
+
+        fun onText(t: String) {
+            endThinking()
+            content.append(t)
+            phase = "回答中…"
+            publish()
+        }
+
+        private fun endThinking() {
+            if (thinking) {
+                thinking = false
+                thinkMs += SystemClock.elapsedRealtime() - thinkStart
+            }
+        }
+
+        fun onSearch(query: String) {
+            endThinking()
+            if (steps.lastOrNull()?.let { it.kind == "search" && it.detail == "进行中…" } != true) {
+                steps += Step("search", "native", if (query.isBlank()) "联网搜索" else "搜索：$query", "进行中…")
+            }
+            phase = "联网搜索中…"
+            publish(force = true)
+        }
+
+        fun onSearchQuery(query: String) {
+            val i = steps.indexOfLast { it.kind == "search" && it.name == "native" }
+            if (i >= 0) steps[i] = steps[i].copy(title = "搜索：$query", detail = "完成")
+            else steps += Step("search", "native", "搜索：$query", "完成")
+            phase = "搜索：${query.take(12)}"
+            publish(force = true)
+        }
+
+        fun addSources(list: List<Source>) {
+            list.forEach { if (it.url.isNotBlank()) sources.putIfAbsent(it.url, it) }
+            val i = steps.indexOfLast { it.kind == "search" && it.name == "native" && it.detail == "进行中…" }
+            if (i >= 0) steps[i] = steps[i].copy(detail = "完成")
+            publish(force = true)
+        }
+
+        fun addStep(step: Step): Int {
+            endThinking()
+            steps += step
+            publish(force = true)
+            return steps.size - 1
+        }
+
+        fun updateStep(i: Int, step: Step) {
+            if (i in steps.indices) steps[i] = step
+            publish(force = true)
+        }
+
+        fun addUsage(i: Int, o: Int) {
+            inTokens += i
+            outTokens += o
+        }
+
+        fun publish(force: Boolean = false) {
+            val now = SystemClock.elapsedRealtime()
+            if (!force && now - lastPublish < 80) return
+            lastPublish = now
+            _live.value = LiveState(
+                sessionId = sid,
+                messageId = msgId,
+                content = content.toString(),
+                reasoning = reasoning.toString(),
+                reasoningMs = thinkMs + if (thinking) now - thinkStart else 0,
+                thinking = thinking,
+                steps = steps.toList(),
+                sources = sources.values.toList(),
+                phase = phase,
+            )
+            if (now - lastSave > 3000) {
+                lastSave = now
+                val snapshot = toEntity(MsgStatus.STREAMING)
+                scope.launch(Dispatchers.IO) { runCatching { db.messages().update(snapshot) } }
+            }
+        }
+
+        fun toEntity(status: Int, error: String = ""): MessageEntity {
+            endThinking()
+            return MessageEntity(
+                id = msgId,
+                sessionId = sid,
+                role = "assistant",
+                content = content.toString(),
+                reasoning = reasoning.toString(),
+                reasoningMs = thinkMs,
+                steps = if (steps.isEmpty()) "" else Http.json.encodeToString(ListSerializer(Step.serializer()), steps),
+                sources = if (sources.isEmpty()) "" else Http.json.encodeToString(ListSerializer(Source.serializer()), sources.values.toList()),
+                status = status,
+                error = error,
+                model = settings.current.model,
+                inputTokens = inTokens,
+                outputTokens = outTokens,
+            )
+        }
+    }
+
+    companion object {
+        const val TAG = "WristAI"
+    }
+}
