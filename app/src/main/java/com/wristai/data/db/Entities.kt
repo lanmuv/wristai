@@ -1,0 +1,72 @@
+package com.wristai.data.db
+
+import androidx.compose.runtime.Immutable
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.PrimaryKey
+
+@Immutable
+@Entity(tableName = "sessions")
+data class SessionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    /** 用户手动改名后不再被自动标题覆盖 */
+    val titleLocked: Boolean = false,
+    val starred: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    /** 上下文压缩产生的摘要，覆盖 id <= summarizedUpTo 的消息 */
+    val summary: String = "",
+    val summarizedUpTo: Long = 0,
+    /** 最近一次回答的追问建议（JSON 字符串数组） */
+    val suggestions: String = "",
+)
+
+object MsgStatus {
+    const val DONE = 0
+    const val STREAMING = 1
+    const val ERROR = 2
+    const val STOPPED = 3
+}
+
+@Immutable
+@Entity(
+    tableName = "messages",
+    indices = [Index("sessionId")],
+    foreignKeys = [
+        ForeignKey(
+            entity = SessionEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["sessionId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+)
+data class MessageEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val sessionId: Long,
+    /** "user" | "assistant" */
+    val role: String,
+    val content: String,
+    val reasoning: String = "",
+    val reasoningMs: Long = 0,
+    /** 工具调用 / 搜索步骤（JSON，见 Step） */
+    val steps: String = "",
+    /** 引用来源（JSON，见 Source） */
+    val sources: String = "",
+    val status: Int = MsgStatus.DONE,
+    val error: String = "",
+    val model: String = "",
+    val inputTokens: Int = 0,
+    val outputTokens: Int = 0,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Immutable
+@Entity(tableName = "memories")
+data class MemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val text: String,
+    val createdAt: Long = System.currentTimeMillis(),
+)
