@@ -1,13 +1,18 @@
 package com.wristai.ui.input
 
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,15 +38,21 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.Text
 import com.wristai.WristApp
 import com.wristai.ui.common.Overlays
@@ -50,6 +61,7 @@ import com.wristai.ui.common.WIcons
 import com.wristai.ui.theme.LocalPalette
 import com.wristai.ui.theme.WColors
 import kotlinx.coroutines.delay
+import kotlin.math.sqrt
 
 data class TextRequest(
     val title: String,
@@ -64,151 +76,301 @@ data class TextRequest(
 
 fun Overlays.input(req: TextRequest) = push { close -> TextInputScreen(req, close) }
 
+private fun clipboardText(ctx: Context): String {
+    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val clip = cm.primaryClip ?: return ""
+    return (0 until clip.itemCount).joinToString("") { clip.getItemAt(it).coerceToText(ctx)?.toString().orEmpty() }
+}
+
 @Composable
 fun TextInputScreen(req: TextRequest, close: () -> Unit) {
-    var text by remember { mutableStateOf(req.initial) }
+    var value by remember { mutableStateOf(TextFieldValue(req.initial, TextRange(req.initial.length))) }
     var ascii by remember { mutableStateOf(req.ascii) }
     var reveal by remember { mutableStateOf(!req.secret) }
-    val focus = remember { FocusRequester() }
-    val p = LocalPalette.current
+    val ctx = LocalContext.current
     val voice = WristApp.instance.voice
 
+    /** 在光标处插入（系统输入法和内置键盘共用） */
+    fun insert(s: String) {
+        val t = value.text
+        val start = value.selection.min.coerceIn(0, t.length)
+        val end = value.selection.max.coerceIn(0, t.length)
+        val nt = t.substring(0, start) + s + t.substring(end)
+        value = TextFieldValue(nt, TextRange(start + s.length))
+    }
+
+    fun backspace() {
+        val t = value.text
+        val start = value.selection.min.coerceIn(0, t.length)
+        val end = value.selection.max.coerceIn(0, t.length)
+        value = when {
+            start != end -> TextFieldValue(t.substring(0, start) + t.substring(end), TextRange(start))
+            start > 0 -> TextFieldValue(t.substring(0, start - 1) + t.substring(start), TextRange(start - 1))
+            else -> value
+        }
+    }
+
+    fun paste() {
+        val clip = clipboardText(ctx).let { if (req.secret || ascii) it.trim() else it }
+        if (clip.isEmpty()) WristApp.instance.engine.notify("剪贴板是空的") else insert(clip)
+    }
+
+    fun dictate() = voice.startListening { r -> if (r.isNotBlank()) insert(r) }
+
     fun submit() {
-        req.onDone(text)
+        req.onDone(value.text)
         close()
     }
 
+    if (ascii) {
+        AsciiLayout(
+            req = req,
+            text = value.text,
+            reveal = reveal,
+            onToggleReveal = { reveal = !reveal },
+            onKey = ::insert,
+            onDelete = ::backspace,
+            onClear = { value = TextFieldValue("") },
+            onPaste = ::paste,
+            onMic = ::dictate,
+            onSystemKeyboard = { ascii = false },
+            onCancel = close,
+            onDone = ::submit,
+        )
+    } else {
+        ImeLayout(
+            req = req,
+            value = value,
+            onValue = { value = it },
+            reveal = reveal,
+            onToggleReveal = { reveal = !reveal },
+            onPaste = ::paste,
+            onMic = ::dictate,
+            onAscii = { ascii = true },
+            onCancel = close,
+            onDone = ::submit,
+        )
+    }
+}
+
+/** 系统输入法模式：输入框和按钮都放在圆屏中部，避开四角 */
+@Composable
+private fun ImeLayout(
+    req: TextRequest,
+    value: TextFieldValue,
+    onValue: (TextFieldValue) -> Unit,
+    reveal: Boolean,
+    onToggleReveal: () -> Unit,
+    onPaste: () -> Unit,
+    onMic: () -> Unit,
+    onAscii: () -> Unit,
+    onCancel: () -> Unit,
+    onDone: () -> Unit,
+) {
+    val p = LocalPalette.current
+    val focus = remember { FocusRequester() }
     Column(
         Modifier
             .fillMaxSize()
-            .padding(top = 26.dp, bottom = 10.dp, start = 20.dp, end = 20.dp),
+            .padding(horizontal = 22.dp, vertical = 30.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
         Text(req.title, fontSize = 12.sp, color = p.accent, maxLines = 1)
-        Spacer(Modifier.height(4.dp))
-        val fieldModifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 40.dp, max = if (ascii) 64.dp else 120.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF1F2328))
-            .padding(horizontal = 10.dp, vertical = 8.dp)
-        if (ascii) {
-            Box(fieldModifier.verticalScroll(rememberScrollState(), reverseScrolling = true)) {
+        Spacer(Modifier.height(6.dp))
+        BasicTextField(
+            value = value,
+            onValueChange = onValue,
+            textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+            cursorBrush = SolidColor(p.accent),
+            visualTransformation = if (reveal) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(
+                imeAction = ImeAction.Done,
+                keyboardType = if (req.secret) KeyboardType.Password else KeyboardType.Text,
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp, max = 110.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF1F2328))
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .focusRequester(focus),
+            decorationBox = { inner ->
+                Box {
+                    if (value.text.isEmpty() && req.hint.isNotEmpty()) Text(req.hint, fontSize = 13.sp, color = WColors.textFaint)
+                    inner()
+                }
+            },
+        )
+        if (req.secret && reveal && value.text.length > 8) KeyPreview(value.text)
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            RoundButton(WIcons.Close, "取消", size = 34.dp, onClick = onCancel)
+            RoundButton(WIcons.Copy, "粘贴", size = 34.dp, onClick = onPaste)
+            RoundButton(WIcons.Mic, "语音输入", size = 34.dp, onClick = onMic)
+            RoundButton(WIcons.Spark, "英文键盘", size = 34.dp, onClick = onAscii)
+            if (req.secret) RoundButton(WIcons.Eye, "显示", size = 34.dp, onClick = onToggleReveal)
+        }
+        Spacer(Modifier.height(8.dp))
+        RoundButton(WIcons.Check, "确定", size = 40.dp, filled = true, onClick = onDone)
+    }
+    LaunchedEffect(Unit) {
+        delay(250)
+        runCatching { focus.requestFocus() }
+    }
+}
+
+@Composable
+private fun KeyPreview(text: String) {
+    // 分段显示，方便核对长 Key
+    Text(
+        text.chunked(4).joinToString(" "),
+        fontSize = 10.sp,
+        fontFamily = FontFamily.Monospace,
+        color = WColors.textDim,
+        textAlign = TextAlign.Center,
+        maxLines = 3,
+        modifier = Modifier.padding(top = 2.dp),
+    )
+}
+
+/** 一行按键：label 为显示文字，weight 为相对宽度 */
+private class K(val label: String, val weight: Float = 1f, val icon: ImageVector? = null, val dark: Boolean = false, val long: (() -> Unit)? = null, val tap: () -> Unit)
+
+/**
+ * 内置英文键盘（全屏）。圆屏每一行可用宽度不同：按该行中心离圆心的距离算出弦长，
+ * 行宽 = 弦长 × 0.9，所以不会被圆角挡住；所有行等高。
+ */
+@Composable
+private fun AsciiLayout(
+    req: TextRequest,
+    text: String,
+    reveal: Boolean,
+    onToggleReveal: () -> Unit,
+    onKey: (String) -> Unit,
+    onDelete: () -> Unit,
+    onClear: () -> Unit,
+    onPaste: () -> Unit,
+    onMic: () -> Unit,
+    onSystemKeyboard: () -> Unit,
+    onCancel: () -> Unit,
+    onDone: () -> Unit,
+) {
+    var page by remember { mutableStateOf(0) } // 0 小写 1 大写 2 符号
+    val p = LocalPalette.current
+    fun chars(s: String) = s.map { c -> K(c.toString()) { onKey(c.toString()) } }
+    val letters = when (page) {
+        2 -> listOf("1234567890", "!@#$%^&*()", "~`=+[]{}|\\", ";:'\",<>?")
+        1 -> listOf("1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM")
+        else -> listOf("1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm")
+    }
+    val rows: List<List<K>> = listOf(
+        chars(letters[0]),
+        chars(letters[1]),
+        chars(letters[2]),
+        listOf(K(if (page == 1) "⇩" else "⇧", 1.4f, dark = true) { page = if (page == 1) 0 else 1 }) +
+            chars(letters[3]) +
+            listOf(K("⌫", 1.4f, icon = WIcons.Del, dark = true, long = onClear, tap = onDelete)),
+        listOf(K(if (page == 2) "abc" else "#+=", 1.5f, dark = true) { page = if (page == 2) 0 else 2 }) +
+            chars("-_./:") + listOf(K("空格", 2f, dark = true) { onKey(" ") }),
+        listOf(
+            K("取消", 1f, icon = WIcons.Close, dark = true, tap = onCancel),
+            K("粘贴", 1f, icon = WIcons.Copy, dark = true, tap = onPaste),
+            K("语音", 1f, icon = WIcons.Mic, dark = true, tap = onMic),
+            K("系统键盘", 1f, icon = WIcons.Keyboard, dark = true, tap = onSystemKeyboard),
+            K("确定", 1.3f, icon = WIcons.Check, tap = onDone),
+        ),
+    )
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val d = minOf(maxWidth, maxHeight)
+        val r = d / 2
+        val fieldTop = d * 0.11f
+        val fieldH = d * 0.15f
+        val rowsTop = d * 0.28f
+        val rowH = d * 0.103f
+        /** y 处（离顶部）的可用行宽 */
+        fun chordAt(y: Dp): Dp {
+            val dy = (y - r).value
+            val half = sqrt((r.value * r.value - dy * dy).coerceAtLeast(0f))
+            return (half * 2 * 0.9f).dp
+        }
+
+        // 输入框
+        val fieldW = chordAt(fieldTop)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = fieldTop),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                Modifier
+                    .width(fieldW)
+                    .height(fieldH)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF1F2328))
+                    .clickable(enabled = req.secret, onClick = onToggleReveal)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .verticalScroll(rememberScrollState(Int.MAX_VALUE)),
+            ) {
                 val shown = if (reveal) text else "•".repeat(text.length)
                 Text(
-                    if (shown.isEmpty()) req.hint.ifEmpty { " " } else "$shown▏",
-                    fontSize = 13.sp,
+                    when {
+                        shown.isNotEmpty() -> "$shown▏"
+                        req.hint.isNotEmpty() -> req.hint
+                        else -> req.title
+                    },
+                    fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     color = if (shown.isEmpty()) WColors.textFaint else Color.White,
                 )
             }
-        } else {
-            BasicTextField(
-                value = text,
-                onValueChange = { text = it },
-                textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
-                cursorBrush = SolidColor(p.accent),
-                visualTransformation = if (reveal) VisualTransformation.None else PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(
-                    imeAction = ImeAction.Done,
-                    keyboardType = if (req.secret) KeyboardType.Password else KeyboardType.Text,
-                ),
-                modifier = fieldModifier.focusRequester(focus),
-                decorationBox = { inner ->
-                    Box {
-                        if (text.isEmpty() && req.hint.isNotEmpty()) Text(req.hint, fontSize = 13.sp, color = WColors.textFaint)
-                        inner()
-                    }
-                },
-            )
-            LaunchedEffect(Unit) {
-                delay(250)
-                runCatching { focus.requestFocus() }
-            }
         }
-        if (req.secret && reveal && text.length > 8) {
-            // 分段显示，方便核对长 Key
-            Text(
-                text.chunked(4).joinToString(" "),
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                color = WColors.textDim,
-                textAlign = TextAlign.Center,
-                maxLines = 3,
-                modifier = Modifier.padding(top = 2.dp),
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        if (ascii) {
-            AsciiKeyboard(
-                onKey = { text += it },
-                onDelete = { if (text.isNotEmpty()) text = text.dropLast(1) },
-                onClear = { text = "" },
-                modifier = Modifier.weight(1f),
-            )
-        } else {
-            Spacer(Modifier.weight(1f))
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            RoundButton(WIcons.Close, "取消", size = 34.dp) { close() }
-            RoundButton(WIcons.Mic, "语音输入", size = 34.dp) {
-                voice.startListening { r -> if (r.isNotBlank()) text += r }
+
+        // 键盘行
+        rows.forEachIndexed { i, keys ->
+            val top = rowsTop + rowH * i
+            // 取该行离圆心更远的那条边计算弦长，保证整行都在圆内
+            val edge = if (top + rowH / 2 > r) top + rowH else top
+            val w = chordAt(edge)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = top)
+                    .height(rowH),
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Row(Modifier.width(w).fillMaxHeight().padding(vertical = 1.5.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    keys.forEach { k -> KeyCell(k, Modifier.weight(k.weight), accent = p.accent) }
+                }
             }
-            RoundButton(if (ascii) WIcons.Keyboard else WIcons.Spark, if (ascii) "系统键盘" else "英文键盘", size = 34.dp) {
-                ascii = !ascii
-            }
-            if (req.secret) RoundButton(WIcons.Eye, "显示", size = 34.dp) { reveal = !reveal }
-            RoundButton(WIcons.Check, "确定", size = 38.dp, filled = true) { submit() }
         }
     }
 }
 
-/** 紧凑英文键盘：输入 API Key、网址、模型名用 */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun AsciiKeyboard(onKey: (String) -> Unit, onDelete: () -> Unit, onClear: () -> Unit, modifier: Modifier = Modifier) {
-    var page by remember { mutableStateOf(0) } // 0 小写 1 大写 2 符号
-    val rows = when (page) {
-        2 -> listOf("1234567890", "!@#$%^&*()", "~`=+[]{}\\|", ";:'\",<>?")
-        else -> listOf("1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm")
-    }.map { r -> if (page == 1) r.uppercase() else r }
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        rows.forEachIndexed { ri, r ->
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (ri == 3) Key(if (page == 1) "⇩" else "⇧", wide = true) { page = if (page == 1) 0 else 1 }
-                r.forEach { c -> Key(c.toString()) { onKey(c.toString()) } }
-                if (ri == 3) Key("⌫", wide = true, onLongClick = onClear) { onDelete() }
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            Key(if (page == 2) "abc" else "#+", wide = true) { page = if (page == 2) 0 else 2 }
-            listOf("-", "_", ".", "/", ":").forEach { s -> Key(s) { onKey(s) } }
-            Key("空格", wide = true) { onKey(" ") }
-        }
-    }
-}
-
-@Composable
-private fun Key(label: String, wide: Boolean = false, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
-    val p = LocalPalette.current
+private fun KeyCell(k: K, modifier: Modifier, accent: Color) {
+    val primary = k.label == "确定"
     Box(
-        Modifier
-            .width(if (wide) 28.dp else 17.dp)
-            .height(24.dp)
+        modifier
+            .fillMaxHeight()
             .clip(RoundedCornerShape(6.dp))
-            .background(if (wide) Color(0xFF2E333A) else p.surface)
-            .then(
-                if (onLongClick != null) {
-                    Modifier.combinedClickableCompat(onClick, onLongClick)
-                } else {
-                    Modifier.clickable(onClick = onClick)
+            .background(
+                when {
+                    primary -> accent
+                    k.dark -> Color(0xFF2E333A)
+                    else -> LocalPalette.current.surface
                 },
-            ),
+            )
+            .combinedClickable(onClick = k.tap, onLongClick = k.long),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, fontSize = if (label.length > 1) 10.sp else 13.sp, color = Color.White, maxLines = 1)
+        if (k.icon != null) {
+            Icon(k.icon, k.label, Modifier.size(14.dp), tint = if (primary) Color.Black else Color.White)
+        } else {
+            Text(k.label, fontSize = if (k.label.length > 1) 10.sp else 13.sp, color = Color.White, maxLines = 1)
+        }
     }
 }
-
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-private fun Modifier.combinedClickableCompat(onClick: () -> Unit, onLongClick: () -> Unit) =
-    this.combinedClickable(onClick = onClick, onLongClick = onLongClick)

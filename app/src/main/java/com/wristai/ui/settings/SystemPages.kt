@@ -19,6 +19,7 @@ import com.wristai.data.settings.VoiceSettings
 import com.wristai.llm.Http
 import com.wristai.ui.LocalPermissions
 import com.wristai.ui.common.ActionButton
+import com.wristai.ui.common.CrownBus
 import com.wristai.ui.common.Hint
 import com.wristai.ui.common.ItemCard
 import com.wristai.ui.common.Overlays
@@ -327,6 +328,9 @@ fun AboutPage(overlays: Overlays) {
             }
         }
         item {
+            ItemCard("表冠诊断", "转动表冠，查看收到的原始事件") { overlays.push { CrownDiagPage() } }
+        }
+        item {
             ItemCard("QuickJS", if (QuickJs.available) "可用" else "不可用") {
                 scope.launch {
                     val r = QuickJs.eval("[1,2,3,4].reduce((a,b)=>a+b)*1.5")
@@ -339,5 +343,16 @@ fun AboutPage(overlays: Overlays) {
                 "系统识别：${if (app.voice.systemSttAvailable) "有" else "无"} · 系统朗读：${if (app.voice.systemTtsAvailable) "有" else "无"}",
             )
         }
+    }
+}
+
+@Composable
+private fun CrownDiagPage() {
+    val log by CrownBus.log.collectAsState()
+    Page("表冠诊断") {
+        item { Hint("转动表冠：这一页应能上下滚动，下方会列出收到的事件。没有任何记录说明系统没有把表冠事件发给 App") }
+        if (log.isEmpty()) item { Hint("（还没有收到事件）") }
+        log.forEach { line -> item { Hint(line) } }
+        repeat(12) { i -> item { ItemCard("滚动测试 ${i + 1}") {} } }
     }
 }

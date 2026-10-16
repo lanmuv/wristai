@@ -28,11 +28,11 @@ class SettingsRepo(context: Context, private val scope: CoroutineScope) {
     val current: AppSettings get() = _state.value
 
     private fun load(): AppSettings = try {
-        if (!file.exists()) AppSettings()
-        else JSON.decodeFromString(AppSettings.serializer(), KeyVault.decrypt(file.readBytes()).toString(Charsets.UTF_8))
+        if (!file.exists()) AppSettings(v = CURRENT_VERSION)
+        else JSON.decodeFromString(AppSettings.serializer(), KeyVault.decrypt(file.readBytes()).toString(Charsets.UTF_8)).migrated()
     } catch (t: Throwable) {
         Log.e("WristAI", "设置读取失败，使用默认值", t)
-        AppSettings()
+        AppSettings(v = CURRENT_VERSION)
     }
 
     fun update(transform: (AppSettings) -> AppSettings) {
@@ -63,7 +63,7 @@ class SettingsRepo(context: Context, private val scope: CoroutineScope) {
 
     fun exportJson(): String = JSON_PRETTY.encodeToString(AppSettings.serializer(), current)
 
-    fun importJson(text: String): AppSettings = JSON.decodeFromString(AppSettings.serializer(), text)
+    fun importJson(text: String): AppSettings = JSON.decodeFromString(AppSettings.serializer(), text).migrated()
 
     companion object {
         val JSON = Json {

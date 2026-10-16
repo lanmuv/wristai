@@ -92,8 +92,7 @@ class ChatEngine(private val app: WristApp) {
     init {
         scope.launch {
             db.messages().markInterrupted()
-            val last = settings.current.lastSessionId
-            if (last > 0 && db.sessions().get(last) != null) _sessionId.value = last
+            // 每次打开默认是新对话；历史会话在右滑的会话列表里
         }
     }
 
@@ -424,7 +423,7 @@ class ChatEngine(private val app: WristApp) {
         postJob = scope.launch {
             val msgs = db.messages().list(sid).filter { it.status == MsgStatus.DONE && it.content.isNotBlank() }
             val lastUser = msgs.lastOrNull { it.role == "user" && it.id < answer.id }?.content.orEmpty()
-            val exchange = "用户：${lastUser.take(1500)}\n\n助手：${answer.content.take(2500)}"
+            val exchange = "用户：${lastUser.take(6000)}\n\n助手：${answer.content.take(12_000)}"
 
             val session = db.sessions().get(sid)
             if (s.agent.autoTitle && session != null && !session.titleLocked && msgs.count { it.role == "assistant" } == 1) {
@@ -491,9 +490,9 @@ class ChatEngine(private val app: WristApp) {
         _live.value = _live.value?.copy(phase = "压缩上下文…")
         val text = buildString {
             if (session.summary.isNotBlank()) append("【之前的摘要】\n").append(session.summary).append("\n\n")
-            old.forEach { append(if (it.role == "user") "用户：" else "助手：").append(it.content.take(2000)).append("\n\n") }
+            old.forEach { append(if (it.role == "user") "用户：" else "助手：").append(it.content.take(20_000)).append("\n\n") }
         }
-        val summary = aux(p, model, Prompts.COMPRESS, text, 600)
+        val summary = aux(p, model, Prompts.COMPRESS, text, 2000)
         if (summary.isBlank()) return false
         db.sessions().setSummary(sid, summary, old.last().id)
         return true

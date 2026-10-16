@@ -56,7 +56,7 @@ object Prompts {
         }
         if (s.agent.memory && memories.isNotEmpty()) {
             append("\n【关于用户的长期记忆】（编号：内容）\n")
-            memories.take(60).forEach { append("- ").append(it.id).append("：").append(it.text).append('\n') }
+            memories.take(300).forEach { append("- ").append(it.id).append("：").append(it.text).append('\n') }
         }
         if (summary.isNotBlank()) {
             append("\n【更早对话的摘要】\n").append(summary.trim()).append('\n')
@@ -69,7 +69,7 @@ object Prompts {
         "每个不超过 14 个字，口语化，站在用户的角度提问。每行一个，不要编号、不要引号、不要其他内容。"
 
     const val COMPRESS = "把下面的对话压缩成一段摘要，供之后继续对话时参考。" +
-        "保留：用户的目标与偏好、已得出的结论和关键数据、尚未解决的问题。300 字以内，只输出摘要。"
+        "保留：用户的目标与偏好、已得出的结论和关键数据、尚未解决的问题。1000 字以内，只输出摘要。"
 
     const val MEMORY_EXTRACT = "你负责维护用户的长期记忆。阅读下面这轮对话，找出值得长期记住的关于用户本人的信息" +
         "（称呼、偏好、生日、常住地、身份、长期计划等）。已有记忆里有的不要重复，一次性的请求不算。" +

@@ -4,6 +4,9 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -14,6 +17,8 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.wristai.data.db.MsgStatus
 import com.wristai.ui.AppRoot
 import com.wristai.ui.Permissions
+import com.wristai.ui.common.CrownBus
+import com.wristai.voice.MicState
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
@@ -43,8 +48,9 @@ class MainActivity : ComponentActivity() {
         // 生成中保持亮屏（防止息屏后网络被系统挂起导致回答中断）
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                combine(app.engine.busy, app.voice.speaking, app.settings.state) { busy, speaking, s ->
-                    s.ui.keepScreenOn && (busy || speaking != null)
+                // 录音期间无条件亮屏：息屏会让录音中断、识别失败
+                combine(app.engine.busy, app.voice.speaking, app.voice.mic, app.settings.state) { busy, speaking, mic, s ->
+                    mic != MicState.Idle || (s.ui.keepScreenOn && (busy || speaking != null))
                 }.collect { keep ->
                     if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -68,7 +74,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // 离开界面时停止录音，避免后台占用麦克风耗电
-        WristApp.instance.voice.cancelListening()
+        // 离开界面时结束录音并照常识别（不丢已说的内容），避免后台一直占用麦克风
+        WristApp.instance.voice.finishListening()
     }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean =
+        CrownBus.onGenericMotion(ev, ViewConfiguration.get(this)) || super.dispatchGenericMotionEvent(ev)
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        CrownBus.onKey(event, resources.displayMetrics.density) || super.dispatchKeyEvent(event)
 }

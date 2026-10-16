@@ -5,9 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.ScrollableState
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,18 +19,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.rotary.onRotaryScrollEvent
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,39 +34,6 @@ import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.Text
 import com.wristai.ui.theme.LocalPalette
 import com.wristai.ui.theme.WColors
-import kotlinx.coroutines.launch
-import kotlin.math.abs
-import kotlin.math.min
-import kotlin.math.sign
-
-/**
- * 表冠滚动：系统每格脉冲可能映射成很大的像素值，这里按设置的灵敏度缩放并限幅，
- * 转多少滚多少，不做惯性，长回答也能精确定位。
- * [active] 为 true 时自动抢焦点（表冠事件只发给有焦点的组件）。
- */
-@Composable
-fun Modifier.crownScroll(state: ScrollableState, active: Boolean = true, reverse: Boolean = false): Modifier {
-    val focus = remember { FocusRequester() }
-    val scope = rememberCoroutineScope()
-    val ui = LocalSettings.current.ui
-    val (factor, maxStep) = when (ui.crownSpeed) {
-        0 -> 0.25f to 14.dp
-        2 -> 0.6f to 40.dp
-        else -> 0.4f to 24.dp
-    }
-    val maxPx = with(LocalDensity.current) { maxStep.toPx() }
-    val dir = (if (reverse) -1f else 1f) * (if (ui.crownReverse) -1f else 1f)
-    LaunchedEffect(active) { if (active) runCatching { focus.requestFocus() } }
-    return this
-        .onRotaryScrollEvent { ev ->
-            val d = ev.verticalScrollPixels
-            val step = d.sign * min(abs(d) * factor, maxPx) * dir
-            scope.launch { state.scrollBy(step) }
-            true
-        }
-        .focusRequester(focus)
-        .focusable()
-}
 
 /** 列表卡片：支持点击和长按 */
 @OptIn(ExperimentalFoundationApi::class)
@@ -250,6 +207,7 @@ fun Pill(
     modifier: Modifier = Modifier,
     selected: Boolean = false,
     icon: ImageVector? = null,
+    singleLine: Boolean = false,
     onClick: () -> Unit,
 ) {
     val p = LocalPalette.current
@@ -267,7 +225,14 @@ fun Pill(
             Icon(icon, null, Modifier.size(14.dp), tint = if (selected) Color.Black else p.accent)
             Spacer(Modifier.width(4.dp))
         }
-        Text(text, fontSize = 12.sp, color = if (selected) Color.Black else Color.White, maxLines = 2, textAlign = TextAlign.Center)
+        Text(
+            text,
+            fontSize = 12.sp,
+            color = if (selected) Color.Black else Color.White,
+            maxLines = if (singleLine) 1 else 2,
+            softWrap = !singleLine,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 

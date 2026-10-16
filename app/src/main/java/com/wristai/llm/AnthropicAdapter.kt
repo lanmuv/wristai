@@ -72,7 +72,7 @@ object AnthropicAdapter : ProtocolAdapter {
                 if (req.nativeSearch && Caps.nativeSearch(p)) addJsonObject {
                     put("type", "web_search_20250305")
                     put("name", "web_search")
-                    put("max_uses", 5)
+                    put("max_uses", 10)
                 }
             }
             if (tools.isNotEmpty()) put("tools", tools)

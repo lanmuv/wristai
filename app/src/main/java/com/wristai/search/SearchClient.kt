@@ -82,19 +82,19 @@ object SearchClient {
 
     fun parse(e: SearchEngine, o: JsonObject): List<SearchResult> = when (e) {
         SearchEngine.BOCHA -> o.obj("data")?.obj("webPages")?.arr("value")?.objects().orEmpty().map {
-            SearchResult(it.str("name").orEmpty(), it.str("url").orEmpty(), (it.str("summary") ?: it.str("snippet")).orEmpty().take(500))
+            SearchResult(it.str("name").orEmpty(), it.str("url").orEmpty(), (it.str("summary") ?: it.str("snippet")).orEmpty().take(800))
         }
         SearchEngine.TAVILY -> o.arr("results")?.objects().orEmpty().map {
-            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), it.str("content").orEmpty().take(500))
+            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), it.str("content").orEmpty().take(800))
         }
         SearchEngine.EXA -> o.arr("results")?.objects().orEmpty().map {
-            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), it.str("text").orEmpty().take(500))
+            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), it.str("text").orEmpty().take(800))
         }
         SearchEngine.JINA -> o.arr("data")?.objects().orEmpty().map {
-            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), (it.str("description") ?: it.str("content")).orEmpty().take(500))
+            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), (it.str("description") ?: it.str("content")).orEmpty().take(800))
         }
         SearchEngine.SEARXNG -> o.arr("results")?.objects().orEmpty().map {
-            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), it.str("content").orEmpty().take(500))
+            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), it.str("content").orEmpty().take(800))
         }
     }
 }

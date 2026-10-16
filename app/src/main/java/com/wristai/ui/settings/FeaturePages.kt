@@ -93,7 +93,7 @@ fun SearchPage(overlays: Overlays) {
         }
         item {
             ItemCard("每次结果数", "${se.maxResults} 条") {
-                overlays.pick("结果数", listOf(3, 5, 8, 10).map { it to "$it 条" }, se.maxResults) { n -> set { it.copy(maxResults = n) } }
+                overlays.pick("结果数", listOf(3, 5, 8, 10, 20).map { it to "$it 条" }, se.maxResults) { n -> set { it.copy(maxResults = n) } }
             }
         }
         item {
@@ -126,14 +126,14 @@ fun AgentPage(overlays: Overlays) {
         if (a.compress) {
             item {
                 ItemCard("压缩阈值", "约 ${a.compressAt / 1000}k token") {
-                    overlays.pick("超过多少 token 时压缩", listOf(4000, 8000, 16000, 32000).map { it to "${it / 1000}k" }, a.compressAt) { v ->
+                    overlays.pick("超过多少 token 时压缩", listOf(32_000, 64_000, 128_000, 256_000, 512_000, 900_000).map { it to "${it / 1000}k" }, a.compressAt) { v ->
                         set { it.copy(compressAt = v) }
                     }
                 }
             }
             item {
                 ItemCard("保留最近消息", "${a.keepRecent} 条") {
-                    overlays.pick("压缩时保留", listOf(4, 6, 10, 16).map { it to "$it 条" }, a.keepRecent) { v -> set { it.copy(keepRecent = v) } }
+                    overlays.pick("压缩时保留", listOf(6, 10, 20, 40, 80).map { it to "$it 条" }, a.keepRecent) { v -> set { it.copy(keepRecent = v) } }
                 }
             }
         }
@@ -174,17 +174,17 @@ fun AgentPage(overlays: Overlays) {
         item { SectionTitle("限制") }
         item {
             ItemCard("工具轮数上限", "${a.maxToolRounds} 轮") {
-                overlays.pick("工具轮数上限", listOf(2, 4, 8, 12, 16).map { it to "$it 轮" }, a.maxToolRounds) { v -> set { it.copy(maxToolRounds = v) } }
+                overlays.pick("工具轮数上限", listOf(4, 8, 16, 32, 64).map { it to "$it 轮" }, a.maxToolRounds) { v -> set { it.copy(maxToolRounds = v) } }
             }
         }
         item {
             ItemCard("历史消息条数", "${a.historyLimit} 条") {
-                overlays.pick("每次带的历史", listOf(10, 20, 40, 80).map { it to "$it 条" }, a.historyLimit) { v -> set { it.copy(historyLimit = v) } }
+                overlays.pick("每次带的历史", listOf(20, 50, 100, 200, 500, 2000).map { it to "$it 条" }, a.historyLimit) { v -> set { it.copy(historyLimit = v) } }
             }
         }
         item {
             ItemCard("最大输出", "${a.maxOutputTokens} token") {
-                overlays.pick("最大输出 token", listOf(1024, 2048, 4096, 8192).map { it to "$it" }, a.maxOutputTokens) { v ->
+                overlays.pick("最大输出 token", listOf(2048, 4096, 8192, 16384, 32768, 65536).map { it to "$it" }, a.maxOutputTokens) { v ->
                     set { it.copy(maxOutputTokens = v) }
                 }
             }

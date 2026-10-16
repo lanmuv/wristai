@@ -26,11 +26,11 @@ import java.net.InetAddress
 object FetchUrlTool : AgentTool {
     override val name = "fetch_url"
     override val label = "读取网页"
-    override val description = "抓取一个公开网页并返回正文文本（去掉导航、脚本等，最多约 6000 字）。用于阅读搜索结果、新闻、文档详情。只支持 http/https 公网地址。"
+    override val description = "抓取一个公开网页并返回正文文本（去掉导航、脚本等，最多约 3 万字）。用于阅读搜索结果、新闻、文档详情。只支持 http/https 公网地址。"
     override val parameters = schema(Triple("url", "string", "网页地址"))
 
-    private const val MAX_BYTES = 1_500_000L
-    private const val MAX_CHARS = 6000
+    private const val MAX_BYTES = 4_000_000L
+    private const val MAX_CHARS = 30_000
 
     override fun title(args: JsonObject) = "读取 ${args.argStr("url").toHttpUrlOrNull()?.host ?: "网页"}"
 

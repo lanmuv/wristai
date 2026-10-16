@@ -11,7 +11,7 @@
 #include <time.h>
 #include "quickjs.h"
 
-#define LOG_LIMIT (16 * 1024)
+#define LOG_LIMIT (64 * 1024)
 
 typedef struct {
     int64_t deadline_ms;

@@ -21,12 +21,12 @@ object Http {
     val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
     /**
-     * 手表经手机蓝牙共享网络，延迟高、偶发卡顿：读超时放宽到 120s（思考模型首字可能很慢），
+     * 手表经手机蓝牙共享网络，延迟高、偶发卡顿：读超时放宽到 300s（长上下文 + 深度思考时首字可能很慢），
      * 全局只用一个 client，复用连接池减少 TLS 握手耗电。
      */
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(300, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()

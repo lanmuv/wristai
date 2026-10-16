@@ -63,16 +63,16 @@ object RunJsTool : AgentTool {
     override val name = "run_js"
     override val label = "运行代码"
     override val description = "在手表本地用 QuickJS 执行 JavaScript，用于精确计算、日期推算、单位换算、数据处理等。" +
-        "最后一个表达式的值作为结果，可用 console.log 输出中间值。纯计算沙箱：没有网络、文件、定时器，3 秒超时。"
+        "最后一个表达式的值作为结果，可用 console.log 输出中间值。纯计算沙箱：没有网络、文件、定时器，10 秒超时。"
     override val parameters = schema(Triple("code", "string", "要执行的 JavaScript 代码"))
 
     override suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput {
-        val r = QuickJs.eval(args.argStr("code"))
+        val r = QuickJs.eval(args.argStr("code"), timeoutMs = 10_000, memLimitMb = 64)
         return if (r.ok) {
             val logs = r.logs.trim()
             val body = buildString {
                 append("结果：").append(r.result)
-                if (logs.isNotEmpty()) append("\n输出：\n").append(logs.take(4000))
+                if (logs.isNotEmpty()) append("\n输出：\n").append(logs.take(32_000))
             }
             ToolOutput(body, summary = r.result.orEmpty().take(60))
         } else {

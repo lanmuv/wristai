@@ -77,7 +77,7 @@ data class SearchSettings(
     /** 每个第三方搜索引擎各自的 Key / 地址 */
     val keys: Map<String, String> = emptyMap(),
     val urls: Map<String, String> = emptyMap(),
-    val maxResults: Int = 5,
+    val maxResults: Int = 8,
 )
 
 @Immutable
@@ -87,9 +87,9 @@ data class AgentSettings(
     val autoTitle: Boolean = true,
     val compress: Boolean = true,
     /** 历史估算 token 超过该值时压缩 */
-    val compressAt: Int = 8000,
+    val compressAt: Int = 128_000,
     /** 压缩时保留的最近消息条数 */
-    val keepRecent: Int = 6,
+    val keepRecent: Int = 10,
     val memory: Boolean = true,
     /** 每轮结束后自动提取值得记住的信息（多一次辅助调用） */
     val autoMemory: Boolean = false,
@@ -100,11 +100,11 @@ data class AgentSettings(
     val weather: Boolean = true,
     val askUser: Boolean = true,
     val calendar: Boolean = false,
-    val maxToolRounds: Int = 8,
+    val maxToolRounds: Int = 16,
     val weatherCity: String = "",
     /** 单次请求最多带的历史消息条数 */
-    val historyLimit: Int = 40,
-    val maxOutputTokens: Int = 4096,
+    val historyLimit: Int = 200,
+    val maxOutputTokens: Int = 8192,
 )
 
 @Immutable
@@ -124,7 +124,7 @@ data class VoiceSettings(
     /** 平台 id -> 字段名 -> 值 */
     val creds: Map<String, Map<String, String>> = emptyMap(),
     val autoRead: Boolean = false,
-    val sendAfterStt: Boolean = false,
+    val sendAfterStt: Boolean = true,
     /** 打开 App / 新对话时自动开始录音 */
     val autoListen: Boolean = false,
     val speed: Float = 1.0f,
@@ -166,9 +166,31 @@ data class AppSettings(
     val voice: VoiceSettings = VoiceSettings(),
     val ui: UiSettings = UiSettings(),
     val lastSessionId: Long = 0,
+    /** 设置格式版本，用于升级时迁移默认值 */
+    val v: Int = 0,
 ) {
     val provider: ProviderConfig? get() = providers.firstOrNull { it.id == providerId }
     val persona: Persona get() = personas.firstOrNull { it.id == personaId } ?: personas.firstOrNull() ?: Presets.defaultPersonas()[0]
+
+    /** 旧版本设置升级：放宽各项上限、识别后直接发送 */
+    fun migrated(): AppSettings {
+        var s = this
+        if (s.v < 2) {
+            val a = s.agent
+            s = s.copy(
+                agent = a.copy(
+                    compressAt = maxOf(a.compressAt, 128_000),
+                    keepRecent = maxOf(a.keepRecent, 10),
+                    maxToolRounds = maxOf(a.maxToolRounds, 16),
+                    historyLimit = maxOf(a.historyLimit, 200),
+                    maxOutputTokens = maxOf(a.maxOutputTokens, 8192),
+                ),
+                search = s.search.copy(maxResults = maxOf(s.search.maxResults, 8)),
+                voice = s.voice.copy(sendAfterStt = true),
+            )
+        }
+        return s.copy(v = CURRENT_VERSION)
+    }
 
     fun auxTarget(): Pair<ProviderConfig, String>? {
         val aux = providers.firstOrNull { it.id == auxProviderId && it.apiKey.isNotBlank() }
@@ -177,3 +199,5 @@ data class AppSettings(
         return p to model
     }
 }
+
+const val CURRENT_VERSION = 2

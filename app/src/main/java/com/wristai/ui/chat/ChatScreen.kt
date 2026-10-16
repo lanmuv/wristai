@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -157,8 +159,17 @@ fun ChatScreen(active: Boolean) {
                 }
             } else if (!busy && suggestions.isNotEmpty() && s.agent.followUps) {
                 item(key = "sugg") {
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp), horizontalAlignment = Alignment.End, modifier = Modifier.fillMaxWidth()) {
-                        suggestions.forEach { q -> Pill(q) { engine.send(q) } }
+                    // 横向一行，左右滑动查看，不占竖向空间
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        // 首尾留白：这一行靠近圆屏底部，两端会被圆角裁掉
+                        Spacer(Modifier.width(18.dp))
+                        suggestions.forEach { q -> Pill(q, singleLine = true) { engine.send(q) } }
+                        Spacer(Modifier.width(18.dp))
                     }
                 }
             }
