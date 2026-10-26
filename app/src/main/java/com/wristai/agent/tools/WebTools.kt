@@ -17,9 +17,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.doubleOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.jsoup.Jsoup
 import java.net.InetAddress
 
@@ -31,11 +34,19 @@ object FetchUrlTool : AgentTool {
 
     private const val MAX_BYTES = 4_000_000L
     private const val MAX_CHARS = 30_000
+    private const val DEEPSEEK_FETCH = "https://api.deepseek.com/v1/tools/fetch"
 
     override fun title(args: JsonObject) = "读取 ${args.argStr("url").toHttpUrlOrNull()?.host ?: "网页"}"
 
     override suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput = withContext(Dispatchers.IO) {
         var url = args.argStr("url").trim().toHttpUrlOrNull() ?: return@withContext ToolOutput("网址无效", isError = true)
+        if (!isPublic(url.host)) return@withContext ToolOutput("不允许访问内网地址", isError = true)
+        val dsKey = ctx.settings.deepseekKey
+        if (ctx.settings.agent.deepseekFetch && dsKey.isNotBlank()) {
+            runCatching { deepseekFetch(url.toString(), dsKey) }
+                .onFailure { android.util.Log.w("WristAI", "DeepSeek Fetch 失败，改用本地抓取", it) }
+                .getOrNull()?.let { return@withContext it }
+        }
         repeat(5) {
             if (!isPublic(url.host)) return@withContext ToolOutput("不允许访问内网地址", isError = true)
             val req = Request.Builder().url(url)
@@ -70,6 +81,25 @@ object FetchUrlTool : AgentTool {
         ToolOutput("重定向次数过多", isError = true)
     }
 
+    /** DeepSeek Fetch API：服务端抓取并转成 Markdown。拿不到正文时返回 null，交给本地抓取 */
+    private fun deepseekFetch(url: String, key: String): ToolOutput? {
+        val body = buildJsonObject { put("url", url) }.toString().toRequestBody(Http.JSON_MEDIA)
+        val req = Request.Builder().url(DEEPSEEK_FETCH).header("Authorization", "Bearer $key").post(body).build()
+        return Http.client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw Http.errorOf(resp)
+            val o = parseObj(resp.body?.string().orEmpty()) ?: return null
+            val content = o.str("content").orEmpty().trim()
+            if (content.isEmpty()) return null
+            val title = o.str("title").orEmpty().trim()
+            val text = if (title.isNotEmpty()) "标题：$title\n\n$content" else content
+            ToolOutput(
+                text.take(MAX_CHARS) + if (text.length > MAX_CHARS) "\n…（已截断）" else "",
+                summary = "${text.length} 字",
+                sources = listOf(Source(title.ifEmpty { url.toHttpUrlOrNull()?.host ?: url }, url)),
+            )
+        }
+    }
+
     private fun extract(bytes: ByteArray, baseUrl: String): String {
         val doc = Jsoup.parse(bytes.inputStream(), null, baseUrl)
         doc.select("script, style, noscript, iframe, svg, nav, footer, header, aside, form, button").remove()
@@ -84,7 +114,7 @@ object FetchUrlTool : AgentTool {
         return if (title.isNotEmpty()) "标题：$title\n\n$body" else body
     }
 
-    private fun isPublic(host: String): Boolean = runCatching {
+    internal fun isPublic(host: String): Boolean = runCatching {
         InetAddress.getAllByName(host).none { a ->
             a.isLoopbackAddress || a.isSiteLocalAddress || a.isLinkLocalAddress || a.isAnyLocalAddress
         }
@@ -101,7 +131,7 @@ object WebSearchTool : AgentTool {
 
     override suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput {
         val q = args.argStr("query")
-        val results = SearchClient.search(ctx.settings.search, q)
+        val results = SearchClient.search(ctx.settings, q)
         if (results.isEmpty()) return ToolOutput("没有搜索到结果", summary = "0 条")
         val text = results.mapIndexed { i, r -> "[${i + 1}] ${r.title}\n${r.url}\n${r.snippet}" }.joinToString("\n\n")
         return ToolOutput(text, summary = "${results.size} 条", sources = results.map { Source(it.title, it.url) })

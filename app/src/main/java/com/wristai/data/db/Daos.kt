@@ -108,6 +108,10 @@ interface MemoryDao {
     @Query("DELETE FROM memories")
     suspend fun clear()
 
+    /** 只保留最新的 keep 条 */
+    @Query("DELETE FROM memories WHERE id NOT IN (SELECT id FROM memories ORDER BY id DESC LIMIT :keep)")
+    suspend fun trim(keep: Int)
+
     @Transaction
     suspend fun replaceAll(items: List<MemoryEntity>) {
         clear()

@@ -40,6 +40,23 @@ class StreamParsingTest {
 
     private fun run(req: LlmRequest): List<LlmEvent> = runBlocking { LlmClient.stream(req).toList() }
 
+    /** 服务端搜索后，最终 message_delta 的累计用量（含搜索结果、缓存命中）大于 message_start 时以它为准 */
+    @Test
+    fun anthropicUsageTakesFinalCumulativeDelta() {
+        server.enqueue(
+            sse(
+                """data: {"type":"message_start","message":{"usage":{"input_tokens":50,"output_tokens":1}}}""",
+                """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}""",
+                """data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"好"}}""",
+                """data: {"type":"content_block_stop","index":0}""",
+                """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":3000,"cache_read_input_tokens":2000,"output_tokens":80}}""",
+                """data: {"type":"message_stop"}""",
+            ),
+        )
+        val events = run(LlmRequest(provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC), "m", "", listOf(HistMsg("user", "hi"))))
+        assertEquals(LlmEvent.Usage(5000, 80), events.filterIsInstance<LlmEvent.Usage>().single())
+    }
+
     @Test
     fun anthropicDeepSeekWithSearchThinkingAndTool() {
         server.enqueue(

@@ -62,6 +62,8 @@ enum class SearchMode(val label: String) {
 
 @Serializable
 enum class SearchEngine(val label: String, val needsKey: Boolean, val defaultUrl: String) {
+    /** DeepSeek 官方 Search API（2026-10 上线），没填 Key 时用 DeepSeek 服务商的 Key */
+    DEEPSEEK("DeepSeek", true, "https://api.deepseek.com/v1/tools/search"),
     BOCHA("博查", true, "https://api.bochaai.com/v1/web-search"),
     TAVILY("Tavily", true, "https://api.tavily.com/search"),
     EXA("Exa", true, "https://api.exa.ai/search"),
@@ -73,7 +75,7 @@ enum class SearchEngine(val label: String, val needsKey: Boolean, val defaultUrl
 @Serializable
 data class SearchSettings(
     val mode: SearchMode = SearchMode.AUTO,
-    val engine: SearchEngine = SearchEngine.BOCHA,
+    val engine: SearchEngine = SearchEngine.DEEPSEEK,
     /** 每个第三方搜索引擎各自的 Key / 地址 */
     val keys: Map<String, String> = emptyMap(),
     val urls: Map<String, String> = emptyMap(),
@@ -95,6 +97,8 @@ data class AgentSettings(
     val autoMemory: Boolean = false,
     val runJs: Boolean = true,
     val fetchUrl: Boolean = true,
+    /** 读网页优先走 DeepSeek Fetch API（服务端抓取，返回 Markdown），失败再本地抓取 */
+    val deepseekFetch: Boolean = true,
     val time: Boolean = true,
     val device: Boolean = true,
     val weather: Boolean = true,
@@ -146,6 +150,8 @@ data class UiSettings(
     val haptics: Boolean = true,
     val showReasoning: Boolean = true,
     val showUsage: Boolean = false,
+    /** 自动加载回答里的网络图片；关闭后点一下才加载 */
+    val loadImages: Boolean = true,
 )
 
 @Immutable
@@ -170,6 +176,9 @@ data class AppSettings(
     val v: Int = 0,
 ) {
     val provider: ProviderConfig? get() = providers.firstOrNull { it.id == providerId }
+    /** 第一个填了 Key 的 DeepSeek 服务商的 Key（Search / Fetch API 共用） */
+    val deepseekKey: String get() = providers.firstOrNull { it.vendor == Vendor.DEEPSEEK && it.apiKey.isNotBlank() }?.apiKey.orEmpty()
+
     val persona: Persona get() = personas.firstOrNull { it.id == personaId } ?: personas.firstOrNull() ?: Presets.defaultPersonas()[0]
 
     /** 旧版本设置升级：放宽各项上限、识别后直接发送 */
@@ -189,6 +198,13 @@ data class AppSettings(
                 voice = s.voice.copy(sendAfterStt = true),
             )
         }
+        if (s.v < 3) {
+            // 没配博查 Key 的老用户改用 DeepSeek Search（可直接复用 DeepSeek 服务商的 Key）
+            val se = s.search
+            if (se.engine == SearchEngine.BOCHA && se.keys[SearchEngine.BOCHA.name].isNullOrBlank()) {
+                s = s.copy(search = se.copy(engine = SearchEngine.DEEPSEEK))
+            }
+        }
         return s.copy(v = CURRENT_VERSION)
     }
 
@@ -200,4 +216,4 @@ data class AppSettings(
     }
 }
 
-const val CURRENT_VERSION = 2
+const val CURRENT_VERSION = 3

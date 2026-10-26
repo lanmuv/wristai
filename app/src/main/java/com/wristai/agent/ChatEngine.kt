@@ -159,6 +159,20 @@ class ChatEngine(private val app: WristApp) {
         }
     }
 
+    /** 原样重发一条用户消息：删掉它之后的所有消息，重新生成回答 */
+    fun retryFrom(userMsgId: Long) {
+        if (_busy.value) {
+            notify("正在回答，先点停止再重试")
+            return
+        }
+        start {
+            val m = db.messages().get(userMsgId) ?: return@start null
+            db.messages().deleteFrom(m.sessionId, m.id + 1)
+            db.sessions().setSuggestions(m.sessionId, "")
+            m.sessionId
+        }
+    }
+
     /** 修改一条用户消息并从那里重新开始 */
     fun editAndResend(userMsgId: Long, newText: String) {
         if (_busy.value || newText.isBlank()) return
@@ -201,7 +215,7 @@ class ChatEngine(private val app: WristApp) {
     fun compressNow() {
         val sid = _sessionId.value
         if (sid == 0L || _busy.value) return
-        scope.launch {
+        scope.launch(Dispatchers.Default) {
             _busy.value = true
             try {
                 val ok = compress(sid, force = true)
@@ -214,10 +228,13 @@ class ChatEngine(private val app: WristApp) {
         }
     }
 
-    /** prepare 返回要生成回答的会话 id（null 表示放弃） */
+    /**
+     * prepare 返回要生成回答的会话 id（null 表示放弃）。
+     * 生成放在后台线程：长会话的历史整理、请求 JSON 拼装、逐字处理流式事件都不占 UI 线程，否则越聊越卡。
+     */
     private fun start(prepare: suspend () -> Long?) {
         _busy.value = true
-        job = scope.launch {
+        job = scope.launch(Dispatchers.Default) {
             val sid = try {
                 prepare()
             } catch (e: Exception) {
@@ -254,7 +271,7 @@ class ChatEngine(private val app: WristApp) {
             val nativeOk = Caps.nativeSearch(provider)
             val mode = s.search.mode
             val useNative = nativeOk && (mode == SearchMode.AUTO || mode == SearchMode.NATIVE)
-            val useClient = SearchClient.configured(s.search) &&
+            val useClient = SearchClient.configured(s) &&
                 (mode == SearchMode.CLIENT || (mode == SearchMode.AUTO && !nativeOk))
             var tools = ToolRegistry.enabled(s, useClient)
             val searchName = when {
@@ -352,6 +369,9 @@ class ChatEngine(private val app: WristApp) {
         val calls = mutableListOf<LlmEvent.ToolCall>()
         var raw: kotlinx.serialization.json.JsonElement = kotlinx.serialization.json.JsonNull
         var stop = "stop"
+        // 用量按「这次请求」取最大值：有的服务每个分片都带累计用量，直接相加会重复计算
+        var usageIn = 0
+        var usageOut = 0
         acc.phase = if (req.effort == Effort.OFF) "生成中…" else "思考中…"
         acc.publish(force = true)
         LlmClient.stream(req).collect { ev ->
@@ -362,13 +382,17 @@ class ChatEngine(private val app: WristApp) {
                 is LlmEvent.SearchQuery -> acc.onSearchQuery(ev.query)
                 is LlmEvent.Sources -> acc.addSources(ev.sources)
                 is LlmEvent.ToolCall -> calls += ev
-                is LlmEvent.Usage -> acc.addUsage(ev.input, ev.output)
+                is LlmEvent.Usage -> {
+                    usageIn = maxOf(usageIn, ev.input)
+                    usageOut = maxOf(usageOut, ev.output)
+                }
                 is LlmEvent.Completed -> {
                     raw = ev.raw
                     stop = ev.stopReason
                 }
             }
         }
+        acc.addUsage(usageIn, usageOut)
         acc.publish(force = true)
         return RoundResult(calls, raw, stop)
     }
@@ -422,7 +446,7 @@ class ChatEngine(private val app: WristApp) {
     private fun launchPostTasks(sid: Long, answer: MessageEntity) {
         val s = settings.current
         val (p, model) = s.auxTarget() ?: return
-        postJob = scope.launch {
+        postJob = scope.launch(Dispatchers.Default) {
             val msgs = db.messages().list(sid).filter { it.status == MsgStatus.DONE && it.content.isNotBlank() }
             val lastUser = msgs.lastOrNull { it.role == "user" && it.id < answer.id }?.content.orEmpty()
             val exchange = "用户：${lastUser.take(6000)}\n\n助手：${answer.content.take(12_000)}"
@@ -450,10 +474,13 @@ class ChatEngine(private val app: WristApp) {
                 runCatching {
                     val existing = db.memories().all().joinToString("\n") { "- ${it.text}" }.ifBlank { "（暂无）" }
                     val out = aux(p, model, Prompts.MEMORY_EXTRACT, "已有记忆：\n$existing\n\n本轮对话：\n$exchange", 200)
+                    val known = db.memories().all().map { it.text }
                     out.lines().map { it.trim().trimStart('-', '•', '*', ' ') }
                         .filter { it.isNotBlank() && it != "无" && it.length <= 60 }
+                        .filter { t -> known.none { k -> k.contains(t) || t.contains(k) } }
                         .take(3)
                         .forEach { db.memories().insert(com.wristai.data.db.MemoryEntity(text = it)) }
+                    db.memories().trim(MAX_MEMORIES)
                 }.onFailure { Log.w(TAG, "记忆提取失败", it) }
             }
         }
@@ -586,7 +613,7 @@ class ChatEngine(private val app: WristApp) {
 
         fun publish(force: Boolean = false) {
             val now = SystemClock.elapsedRealtime()
-            if (!force && now - lastPublish < 80) return
+            if (!force && now - lastPublish < 120) return
             lastPublish = now
             _live.value = LiveState(
                 sessionId = sid,
@@ -599,7 +626,8 @@ class ChatEngine(private val app: WristApp) {
                 sources = sources.values.toList(),
                 phase = phase,
             )
-            if (now - lastSave > 3000) {
+            // 定期落库只为进程被杀时不丢内容；每次写库都会让聊天页重新查询整个会话，所以别太频繁
+            if (now - lastSave > 10_000) {
                 lastSave = now
                 val snapshot = toEntity(MsgStatus.STREAMING)
                 scope.launch(Dispatchers.IO) { runCatching { db.messages().update(snapshot) } }
@@ -628,5 +656,8 @@ class ChatEngine(private val app: WristApp) {
 
     companion object {
         const val TAG = "WristAI"
+
+        /** 自动提取的记忆只保留最新这么多条，避免系统提示词越积越长 */
+        const val MAX_MEMORIES = 150
     }
 }

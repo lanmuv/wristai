@@ -139,9 +139,7 @@ object AnthropicAdapter : ProtocolAdapter {
             val o = parseObj(ev.data) ?: return emptyList()
             val out = mutableListOf<LlmEvent>()
             when (o.str("type") ?: ev.event) {
-                "message_start" -> o.obj("message")?.obj("usage")?.let { u ->
-                    inputTokens = (u.int("input_tokens") ?: 0) + (u.int("cache_read_input_tokens") ?: 0)
-                }
+                "message_start" -> o.obj("message")?.obj("usage")?.let(::takeUsage)
                 "content_block_start" -> {
                     val idx = o.int("index") ?: return out
                     val cb = o.obj("content_block") ?: return out
@@ -190,11 +188,21 @@ object AnthropicAdapter : ProtocolAdapter {
                 }
                 "message_delta" -> {
                     o.obj("delta")?.str("stop_reason")?.let { stop = it }
-                    o.obj("usage")?.int("output_tokens")?.let { outputTokens = it }
+                    o.obj("usage")?.let(::takeUsage)
                 }
                 "error" -> throw LlmException(o.obj("error")?.str("message") ?: o.toString())
             }
             return out
+        }
+
+        /**
+         * message_start 里的输入量只是发请求时的提示词；服务端搜索把网页结果塞进上下文后，
+         * 最终的 message_delta 才给出累计用量（含搜索结果、缓存命中），所以两处都读、取较大值。
+         */
+        private fun takeUsage(u: JsonObject) {
+            val input = (u.int("input_tokens") ?: 0) + (u.int("cache_read_input_tokens") ?: 0) + (u.int("cache_creation_input_tokens") ?: 0)
+            inputTokens = maxOf(inputTokens, input)
+            u.int("output_tokens")?.let { outputTokens = maxOf(outputTokens, it) }
         }
 
         /** 重建本轮 assistant 内容块，供工具循环原样回传 */

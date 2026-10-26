@@ -156,6 +156,7 @@ fun AppearancePage(overlays: Overlays) {
         item { ToggleCard("顶部显示时间", u.showTime) { b -> set { it.copy(showTime = b) } } }
         item { ToggleCard("显示思考过程", u.showReasoning) { b -> set { it.copy(showReasoning = b) } } }
         item { ToggleCard("显示 token 用量", u.showUsage) { b -> set { it.copy(showUsage = b) } } }
+        item { ToggleCard("自动加载图片", u.loadImages, "关闭后图片需点一下才加载（省流量）") { b -> set { it.copy(loadImages = b) } } }
     }
 }
 

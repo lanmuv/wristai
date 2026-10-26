@@ -56,7 +56,7 @@ object Prompts {
         }
         if (s.agent.memory && memories.isNotEmpty()) {
             append("\n【关于用户的长期记忆】（编号：内容）\n")
-            memories.take(300).forEach { append("- ").append(it.id).append("：").append(it.text).append('\n') }
+            memories.take(100).forEach { append("- ").append(it.id).append("：").append(it.text).append('\n') }
         }
         if (summary.isNotBlank()) {
             append("\n【更早对话的摘要】\n").append(summary.trim()).append('\n')

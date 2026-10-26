@@ -60,7 +60,7 @@ fun SettingsScreen(active: Boolean) {
                 val sub = when {
                     s.search.mode == SearchMode.OFF -> "关闭"
                     p != null && Caps.nativeSearch(p) && s.search.mode != SearchMode.CLIENT -> "${s.search.mode.label} · ${Caps.nativeSearchName(p)}"
-                    SearchClient.configured(s.search) -> "${s.search.mode.label} · ${s.search.engine.label}"
+                    SearchClient.configured(s) -> "${s.search.mode.label} · ${s.search.engine.label}"
                     else -> "${s.search.mode.label} · 当前模型无原生搜索"
                 }
                 ItemCard("联网搜索", sub, icon = WIcons.Globe) { overlays.push { SearchPage(overlays) } }

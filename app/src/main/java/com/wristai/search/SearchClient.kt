@@ -1,7 +1,7 @@
 package com.wristai.search
 
+import com.wristai.data.settings.AppSettings
 import com.wristai.data.settings.SearchEngine
-import com.wristai.data.settings.SearchSettings
 import com.wristai.llm.Http
 import com.wristai.llm.LlmException
 import com.wristai.llm.arr
@@ -24,18 +24,26 @@ data class SearchResult(val title: String, val url: String, val snippet: String)
 /** 第三方搜索引擎（模型没有原生搜索时，作为 web_search 工具提供给模型） */
 object SearchClient {
 
-    fun keyOf(s: SearchSettings, e: SearchEngine = s.engine) = s.keys[e.name].orEmpty()
-    fun urlOf(s: SearchSettings, e: SearchEngine = s.engine) = s.urls[e.name].orEmpty().ifBlank { e.defaultUrl }
+    /** 搜索引擎自己的 Key；DeepSeek 没单独填时用 DeepSeek 服务商的 Key */
+    fun ownKey(s: AppSettings, e: SearchEngine = s.search.engine) = s.search.keys[e.name].orEmpty()
+    fun keyOf(s: AppSettings, e: SearchEngine = s.search.engine) =
+        ownKey(s, e).ifBlank { if (e == SearchEngine.DEEPSEEK) s.deepseekKey else "" }
+    fun urlOf(s: AppSettings, e: SearchEngine = s.search.engine) = s.search.urls[e.name].orEmpty().ifBlank { e.defaultUrl }
 
     /** 当前选中的引擎是否已配置好（有 Key / 有地址） */
-    fun configured(s: SearchSettings): Boolean =
-        if (s.engine.needsKey) keyOf(s).isNotBlank() else urlOf(s).isNotBlank()
+    fun configured(s: AppSettings): Boolean =
+        if (s.search.engine.needsKey) keyOf(s).isNotBlank() else urlOf(s).isNotBlank()
 
-    suspend fun search(s: SearchSettings, query: String): List<SearchResult> = withContext(Dispatchers.IO) {
-        val n = s.maxResults.coerceIn(1, 10)
+    suspend fun search(s: AppSettings, query: String): List<SearchResult> = withContext(Dispatchers.IO) {
+        val engine = s.search.engine
+        val n = s.search.maxResults.coerceIn(1, 10)
         val key = keyOf(s)
         val url = urlOf(s)
-        val req: Request = when (s.engine) {
+        val req: Request = when (engine) {
+            SearchEngine.DEEPSEEK -> post(url, buildJsonObject {
+                put("query", query.take(128))
+                put("count", n)
+            }).header("Authorization", "Bearer $key").build()
             SearchEngine.BOCHA -> post(url, buildJsonObject {
                 put("query", query)
                 put("summary", true)
@@ -73,7 +81,7 @@ object SearchClient {
             resp.body?.string().orEmpty()
         }
         val o = parseObj(body) ?: return@withContext emptyList()
-        parse(s.engine, o).filter { it.url.isNotBlank() }.take(n)
+        parse(engine, o).filter { it.url.isNotBlank() }.take(n)
     }
 
     private fun post(url: String, body: JsonObject) = Request.Builder()
@@ -81,6 +89,14 @@ object SearchClient {
         .post(body.toString().toRequestBody(Http.JSON_MEDIA))
 
     fun parse(e: SearchEngine, o: JsonObject): List<SearchResult> = when (e) {
+        // summary 是给模型看的 600~800 字摘要，snippet 是给界面的短摘要
+        SearchEngine.DEEPSEEK -> o.arr("results")?.objects().orEmpty().map {
+            val date = it.str("date")?.take(10)
+            val site = it.str("site_name")
+            val head = listOfNotNull(site, date).joinToString(" · ")
+            val body = (it.str("summary")?.takeIf { s -> s.isNotBlank() } ?: it.str("snippet")).orEmpty().take(800)
+            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), if (head.isEmpty()) body else "（$head）$body")
+        }
         SearchEngine.BOCHA -> o.obj("data")?.obj("webPages")?.arr("value")?.objects().orEmpty().map {
             SearchResult(it.str("name").orEmpty(), it.str("url").orEmpty(), (it.str("summary") ?: it.str("snippet")).orEmpty().take(800))
         }

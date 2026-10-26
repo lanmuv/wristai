@@ -95,7 +95,7 @@ fun AssistantMessage(
         if (steps.isNotEmpty()) StepsView(steps)
         val phase = live?.phase.orEmpty()
         if (content.isNotBlank()) {
-            Markdown(content)
+            Markdown(content, cache = !streaming)
         } else if (streaming) {
             Text(phase.ifBlank { "思考中…" }, fontSize = 12.sp, color = WColors.textDim)
         }
@@ -133,7 +133,7 @@ fun AssistantMessage(
                 )
                 if (s.ui.showUsage && (msg.inputTokens > 0 || msg.outputTokens > 0)) {
                     Spacer(Modifier.width(6.dp))
-                    Text("↑${msg.inputTokens} ↓${msg.outputTokens}", fontSize = 10.sp, color = WColors.textFaint)
+                    Text("↑${tokens(msg.inputTokens)} ↓${tokens(msg.outputTokens)}", fontSize = 10.sp, color = WColors.textFaint)
                 }
             }
         }
@@ -164,7 +164,9 @@ private fun Reasoning(id: Long, text: String, ms: Long, thinking: Boolean) {
             Text(if (open) "收起" else "展开", fontSize = 10.sp, color = WColors.textFaint)
         }
         if (open) {
-            Text(text.trim(), fontSize = 11.sp, lineHeight = 16.sp, color = WColors.textDim)
+            // 思考还在进行时只显示末尾一段：几万字的思考每 0.1 秒整段重排会很卡
+            val shown = if (thinking && text.length > 1500) "…" + text.takeLast(1500) else text
+            Text(shown.trim(), fontSize = 11.sp, lineHeight = 16.sp, color = WColors.textDim)
         } else if (thinking) {
             Text(text.takeLast(80).replace('\n', ' '), fontSize = 10.sp, color = WColors.textFaint, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
@@ -216,6 +218,14 @@ private fun SourcesView(id: Long, sources: List<Source>) {
             }
         }
     }
+}
+
+/** 12345 → 12.3k；手表上数字太长看不清 */
+internal fun tokens(n: Int): String = when {
+    n >= 1_000_000 -> "%.1fM".format(n / 1_000_000.0)
+    n >= 10_000 -> "%.0fk".format(n / 1000.0)
+    n >= 1_000 -> "%.1fk".format(n / 1000.0)
+    else -> n.toString()
 }
 
 private fun <T> decode(json: String, ser: kotlinx.serialization.KSerializer<T>): List<T> =

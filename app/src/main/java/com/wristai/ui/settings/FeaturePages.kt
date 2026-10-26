@@ -64,6 +64,7 @@ fun SearchPage(overlays: Overlays) {
             ItemCard("搜索引擎", se.engine.label) {
                 overlays.pick("搜索引擎", SearchEngine.entries.map { it to it.label }, se.engine, subtitle = {
                     when (it) {
+                        SearchEngine.DEEPSEEK -> "官方 Search API，默认用 DeepSeek 服务商的 Key"
                         SearchEngine.BOCHA -> "国内直连，中文结果好"
                         SearchEngine.TAVILY -> "为 AI 设计，每月有免费额度"
                         SearchEngine.EXA -> "语义搜索"
@@ -75,8 +76,9 @@ fun SearchPage(overlays: Overlays) {
         }
         if (se.engine.needsKey) {
             item {
-                val k = SearchClient.keyOf(se)
-                ItemCard("${se.engine.label} Key", mask(k)) {
+                val k = SearchClient.ownKey(s)
+                val shown = if (k.isBlank() && SearchClient.keyOf(s).isNotBlank()) "用 DeepSeek 服务商的 Key" else mask(k)
+                ItemCard("${se.engine.label} Key", shown) {
                     overlays.input(TextRequest("${se.engine.label} API Key", initial = k, secret = true, ascii = true) { t ->
                         set { it.copy(keys = it.keys + (it.engine.name to t.trim())) }
                     })
@@ -100,7 +102,7 @@ fun SearchPage(overlays: Overlays) {
             ActionButton("测试搜索") {
                 overlays.input(TextRequest("搜索关键词", initial = "今天的新闻") { q ->
                     scope.launch {
-                        runCatching { SearchClient.search(app.settings.current.search, q) }
+                        runCatching { SearchClient.search(app.settings.current, q) }
                             .onSuccess { r -> notify(if (r.isEmpty()) "没有结果" else "✓ ${r.size} 条：${r.first().title.take(20)}") }
                             .onFailure { notify("✗ ${it.message}") }
                     }
@@ -149,6 +151,13 @@ fun AgentPage(overlays: Overlays) {
             }
         }
         item { ToggleCard("读取网页", a.fetchUrl, "抓取网页正文") { v -> set { it.copy(fetchUrl = v) } } }
+        if (a.fetchUrl) {
+            item {
+                ToggleCard("用 DeepSeek Fetch 读网页", a.deepseekFetch, "服务端抓取，能读更多网站；需 DeepSeek Key，失败自动改为本地抓取") { v ->
+                    set { it.copy(deepseekFetch = v) }
+                }
+            }
+        }
         item { ToggleCard("获取时间", a.time, "真实日期、星期、农历") { v -> set { it.copy(time = v) } } }
         item { ToggleCard("查天气", a.weather, "Open-Meteo，免 Key") { v -> set { it.copy(weather = v) } } }
         if (a.weather) {

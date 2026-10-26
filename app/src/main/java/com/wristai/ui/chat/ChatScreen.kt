@@ -61,6 +61,7 @@ import com.wristai.ui.input.input
 import com.wristai.ui.theme.LocalAccentBrush
 import com.wristai.ui.theme.LocalPalette
 import com.wristai.ui.theme.WColors
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
@@ -78,12 +79,14 @@ fun ChatScreen(active: Boolean) {
 
     val sid by engine.sessionId.collectAsState()
     val messages by remember(sid) {
-        if (sid == 0L) flowOf(emptyList()) else app.db.messages().observe(sid)
+        if (sid == 0L) flowOf(emptyList()) else app.db.messages().observe(sid).distinctUntilChanged()
     }.collectAsState(emptyList())
     val session by remember(sid) {
-        if (sid == 0L) flowOf(null) else app.db.sessions().observe(sid)
+        if (sid == 0L) flowOf(null) else app.db.sessions().observe(sid).distinctUntilChanged()
     }.collectAsState(null)
-    val live by engine.live.collectAsState()
+    // 流式内容每 0.1 秒变一次：整页只关心「哪条在生成」，具体内容只在那一条里读取，其余消息不跟着重组
+    val liveState = engine.live.collectAsState()
+    val liveId by remember { derivedStateOf { liveState.value?.messageId } }
     val ask by engine.ask.collectAsState()
     val busy by engine.busy.collectAsState()
     val speaking by app.voice.speaking.collectAsState()
@@ -111,6 +114,7 @@ fun ChatScreen(active: Boolean) {
     fun userMenu(m: MessageEntity) = overlays.menu(
         null,
         listOf(
+            MenuItem("重试") { engine.retryFrom(m.id) },
             MenuItem("编辑后重发") {
                 overlays.input(TextRequest("编辑消息", initial = m.content) { t -> engine.editAndResend(m.id, t) })
             },
@@ -179,7 +183,7 @@ fun ChatScreen(active: Boolean) {
                 } else {
                     AssistantMessage(
                         msg = m,
-                        live = live?.takeIf { it.messageId == m.id },
+                        live = if (m.id == liveId) liveState.value?.takeIf { it.messageId == m.id } else null,
                         speaking = speaking == m.id,
                         onSpeak = { app.voice.toggleSpeak(m.id, m.content) },
                         onRetry = { engine.regenerate(m.id) },

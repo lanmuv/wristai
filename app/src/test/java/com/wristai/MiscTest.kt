@@ -1,13 +1,19 @@
 package com.wristai
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextAlign
+import com.wristai.data.settings.AppSettings
 import com.wristai.data.settings.Effort
+import com.wristai.data.settings.SearchSettings
 import com.wristai.data.settings.SearchEngine
 import com.wristai.data.settings.Vendor
 import com.wristai.llm.OpenAiChatAdapter
 import com.wristai.llm.parseObj
 import com.wristai.search.SearchClient
 import com.wristai.ui.markdown.MdBlock
+import com.wristai.ui.markdown.MdInline
 import com.wristai.ui.markdown.MdParser
+import com.wristai.ui.markdown.Tex
 import com.wristai.voice.SpeechText
 import com.wristai.voice.Tc3
 import kotlinx.serialization.json.JsonPrimitive
@@ -24,11 +30,11 @@ class MiscTest {
         assertEquals(MdBlock.Heading(1, "标题"), b[0])
         assertEquals(MdBlock.Paragraph("正文**粗**"), b[1])
         assertEquals(MdBlock.Item("•", 0, "a"), b[2])
-        assertEquals(MdBlock.Item("•", 1, "b"), b[3])
+        assertEquals(MdBlock.Item("◦", 1, "b"), b[3])
         assertEquals(MdBlock.Item("1.", 0, "one"), b[4])
-        assertEquals(MdBlock.Quote("引用"), b[5])
+        assertEquals(MdBlock.Quote(listOf(MdBlock.Paragraph("引用"))), b[5])
         assertEquals(MdBlock.Code("kotlin", "val x = 1"), b[6])
-        assertEquals(MdBlock.Table(listOf(listOf("a", "b"), listOf("1", "2"))), b[7])
+        assertEquals(MdBlock.Table(listOf(listOf("a", "b"), listOf("1", "2")), listOf(TextAlign.Start, TextAlign.Start)), b[7])
         assertEquals(MdBlock.Rule, b[8])
     }
 
@@ -54,6 +60,60 @@ class MiscTest {
         assertEquals(JsonPrimitive(false), OpenAiChatAdapter.reasoningParams(Vendor.QWEN, Effort.OFF)["enable_thinking"])
         assertEquals(JsonPrimitive("max"), OpenAiChatAdapter.reasoningParams(Vendor.DEEPSEEK, Effort.MAX)["reasoning_effort"])
         assertTrue(OpenAiChatAdapter.reasoningParams(Vendor.OPENAI, Effort.DEFAULT).isEmpty())
+    }
+
+    @Test
+    fun markdownExtras() {
+        val md = "标题\n===\n看图：![猫](https://a.com/c.png) 结束\n\n$$\n\\frac{1}{2}\n$$\n- 第一项\n  续行\n\n| 名 | 值 |\n|:--|--:|\n| a | 1 |\n> - 引用里的列表"
+        val b = MdParser.parse(md)
+        assertEquals(MdBlock.Heading(1, "标题"), b[0])
+        assertEquals(MdBlock.Paragraph("看图："), b[1])
+        assertEquals(MdBlock.Image("猫", "https://a.com/c.png"), b[2])
+        assertEquals(MdBlock.Paragraph("结束"), b[3])
+        assertEquals(MdBlock.Math("\\frac{1}{2}"), b[4])
+        assertEquals(MdBlock.Item("•", 0, "第一项\n续行"), b[5])
+        val t = b[6] as MdBlock.Table
+        assertEquals(listOf(listOf("名", "值"), listOf("a", "1")), t.rows)
+        assertEquals(listOf(TextAlign.Start, TextAlign.End), t.aligns)
+        assertEquals(MdBlock.Quote(listOf(MdBlock.Item("•", 0, "引用里的列表"))), b[7])
+    }
+
+    @Test
+    fun texToUnicode() {
+        assertEquals("1/2", Tex.toUnicode("\\frac{1}{2}"))
+        assertEquals("x² + y₁ ≤ √(a+b)", Tex.toUnicode("x^2 + y_1 \\le \\sqrt{a+b}"))
+        assertEquals("α × β → ∞", Tex.toUnicode("\\alpha \\times \\beta \\to \\infty"))
+        assertEquals("ℝⁿ", Tex.toUnicode("\\mathbb{R}^n"))
+        assertEquals("E = mc²", Tex.toUnicode("E = mc^{2}"))
+        assertEquals("sin x", Tex.toUnicode("\\sin x"))
+        assertEquals("(a+b)/(c-d)", Tex.toUnicode("\\frac{a+b}{c-d}"))
+    }
+
+    @Test
+    fun inlineMathAndPrices() {
+        val accent = Color.Cyan
+        assertEquals("面积 π r²", MdInline.render("面积 \$\\pi r^2\$", accent, Color.Black).text)
+        // 价格不是公式
+        assertEquals("花了 \$5 和 \$10", MdInline.render("花了 \$5 和 \$10", accent, Color.Black).text)
+        assertEquals("第一行\n第二行", MdInline.render("第一行<br>第二行", accent, Color.Black).text)
+        assertEquals("据报道1", MdInline.render("据报道[citation:1]", accent, Color.Black).text)
+        assertEquals("snake_case_name", MdInline.render("snake_case_name", accent, Color.Black).text)
+    }
+
+    @Test
+    fun deepseekSearchParsing() {
+        val o = parseObj("""{"results":[{"rerank_score":2.1,"title":"T","url":"https://u","snippet":"short","summary":"long summary","content":"","site_name":"新华网","date":"2026-10-17T08:00:00Z","authority":4}]}""")!!
+        val r = SearchClient.parse(SearchEngine.DEEPSEEK, o).single()
+        assertEquals("T", r.title)
+        assertEquals("（新华网 · 2026-10-17）long summary", r.snippet)
+    }
+
+    @Test
+    fun settingsMigrationSwitchesUnconfiguredBochaToDeepSeek() {
+        val old = AppSettings(search = SearchSettings(engine = SearchEngine.BOCHA), v = 2).migrated()
+        assertEquals(SearchEngine.DEEPSEEK, old.search.engine)
+        val kept = AppSettings(search = SearchSettings(engine = SearchEngine.BOCHA, keys = mapOf("BOCHA" to "k")), v = 2).migrated()
+        assertEquals(SearchEngine.BOCHA, kept.search.engine)
     }
 
     @Test
