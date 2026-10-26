@@ -339,6 +339,8 @@ class ChatEngine(private val app: WristApp) {
             } catch (e: LlmException) {
                 if (!e.retryable || attempt >= 2 || acc.mark() != before) throw e
                 attempt++
+                // 重试走新连接，不再复用可能已失效的旧连接
+                Http.resetConnections()
                 acc.phase = "网络不稳定，重试第 $attempt 次…"
                 acc.publish(force = true)
                 delay(1500L * attempt)

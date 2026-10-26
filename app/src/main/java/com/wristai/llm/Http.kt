@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -23,13 +24,25 @@ object Http {
     /**
      * 手表经手机蓝牙共享网络，延迟高、偶发卡顿：读超时放宽到 300s（长上下文 + 深度思考时首字可能很慢），
      * 全局只用一个 client，复用连接池减少 TLS 握手耗电。
+     *
+     * 空闲连接只保留 20s：蓝牙代理 / NAT 会悄悄丢掉空闲连接且不发 FIN，
+     * 复用这种「死连接」时请求能写出去却永远等不到回应（界面一直「思考中」）。
      */
     val client: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(5, 20, TimeUnit.SECONDS))
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(300, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
+
+    /** 模型流式请求专用：HTTP/2 连接定期 ping，连接中途失效时尽快报错重试，而不是干等读超时 */
+    val stream: OkHttpClient = client.newBuilder().pingInterval(15, TimeUnit.SECONDS).build()
+
+    /** 丢弃所有空闲连接（回到前台、网络切换、重试前调用；进行中的请求不受影响） */
+    fun resetConnections() {
+        runCatching { client.connectionPool.evictAll() }
+    }
 
     /** 不跟随重定向的 client（抓网页时手动校验每一跳） */
     val noRedirect: OkHttpClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()

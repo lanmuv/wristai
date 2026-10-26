@@ -2,6 +2,16 @@ package com.wristai.ui.input
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.drawable.GradientDrawable
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.text.method.PasswordTransformationMethod
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,36 +32,32 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.graphics.ColorUtils
 import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.Text
 import com.wristai.WristApp
@@ -168,7 +174,6 @@ private fun ImeLayout(
     onDone: () -> Unit,
 ) {
     val p = LocalPalette.current
-    val focus = remember { FocusRequester() }
     Column(
         Modifier
             .fillMaxSize()
@@ -178,29 +183,19 @@ private fun ImeLayout(
     ) {
         Text(req.title, fontSize = 12.sp, color = p.accent, maxLines = 1)
         Spacer(Modifier.height(6.dp))
-        BasicTextField(
+        ImeField(
             value = value,
-            onValueChange = onValue,
-            textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
-            cursorBrush = SolidColor(p.accent),
-            visualTransformation = if (reveal) VisualTransformation.None else PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(
-                imeAction = ImeAction.Done,
-                keyboardType = if (req.secret) KeyboardType.Password else KeyboardType.Text,
-            ),
+            onValue = onValue,
+            reveal = reveal,
+            secret = req.secret,
+            hint = req.hint,
+            accent = p.accent.toArgb(),
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 44.dp, max = 110.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(Color(0xFF1F2328))
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-                .focusRequester(focus),
-            decorationBox = { inner ->
-                Box {
-                    if (value.text.isEmpty() && req.hint.isNotEmpty()) Text(req.hint, fontSize = 13.sp, color = WColors.textFaint)
-                    inner()
-                }
-            },
+                .padding(horizontal = 10.dp, vertical = 8.dp),
         )
         if (req.secret && reveal && value.text.length > 8) KeyPreview(value.text)
         Spacer(Modifier.height(10.dp))
@@ -214,9 +209,105 @@ private fun ImeLayout(
         Spacer(Modifier.height(8.dp))
         RoundButton(WIcons.Check, "确定", size = 40.dp, filled = true, onClick = onDone)
     }
+}
+
+/** 能把「仅移动光标」也报出来的 EditText（TextWatcher 只管文字变化） */
+private class ImeEditText(ctx: Context) : EditText(ctx) {
+    // 父类构造期间就会回调 onSelectionChanged，此时字段还没初始化，所以用可空类型
+    var onSelection: (() -> Unit)? = null
+
+    override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+        super.onSelectionChanged(selStart, selEnd)
+        onSelection?.invoke()
+    }
+}
+
+/**
+ * 系统输入法输入框：用原生 EditText 而不是 Compose BasicTextField。
+ * 部分手表输入法删字发的是 DEL 按键事件，BasicTextField 处理按键删字后不把新文本 / 光标回报给输入法，
+ * 输入法自己的预览一直显示删之前的内容；EditText 与输入法的交互和其他应用一致。
+ */
+@Composable
+private fun ImeField(
+    value: TextFieldValue,
+    onValue: (TextFieldValue) -> Unit,
+    reveal: Boolean,
+    secret: Boolean,
+    hint: String,
+    accent: Int,
+    modifier: Modifier,
+) {
+    val currentOnValue by rememberUpdatedState(onValue)
+    val density = LocalDensity.current
+    var view by remember { mutableStateOf<ImeEditText?>(null) }
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            ImeEditText(ctx).apply {
+                background = null
+                setPadding(0, 0, 0, 0)
+                gravity = Gravity.TOP or Gravity.START
+                setTextColor(android.graphics.Color.WHITE)
+                setHintTextColor(WColors.textFaint.toArgb())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                this.hint = hint
+                highlightColor = ColorUtils.setAlphaComponent(accent, 0x66)
+                textCursorDrawable = GradientDrawable().apply {
+                    setColor(accent)
+                    setSize(with(density) { 2.dp.roundToPx() }, 0)
+                }
+                // 多行排版，但告诉输入法的类型不带 MULTI_LINE，输入法才显示「完成」键而不是换行
+                isSingleLine = false
+                setRawInputType(InputType.TYPE_CLASS_TEXT or if (secret) InputType.TYPE_TEXT_VARIATION_PASSWORD else 0)
+                imeOptions = EditorInfo.IME_ACTION_DONE
+                setText(value.text)
+                setSelection(value.selection.min.coerceIn(0, length()), value.selection.max.coerceIn(0, length()))
+                fun report() = currentOnValue(TextFieldValue(text.toString(), TextRange(selectionStart.coerceAtLeast(0), selectionEnd.coerceAtLeast(0))))
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                    override fun afterTextChanged(s: Editable?) = report()
+                })
+                onSelection = ::report
+                // 输入法「完成」：收起键盘，回到本页再点确定
+                setOnEditorActionListener { v, actionId, _ ->
+                    if (actionId == EditorInfo.IME_ACTION_DONE) {
+                        ctx.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(v.windowToken, 0)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                view = this
+            }
+        },
+        update = { et ->
+            // 粘贴 / 语音输入等从外部改了内容时同步进来；内容相同则不动，避免打断输入法的组字
+            if (et.text.toString() != value.text) {
+                et.setText(value.text)
+            }
+            val s = value.selection.min.coerceIn(0, et.length())
+            val e = value.selection.max.coerceIn(0, et.length())
+            if (et.selectionStart != s || et.selectionEnd != e) et.setSelection(s, e)
+            val tm = if (reveal) null else PasswordTransformationMethod.getInstance()
+            if (et.transformationMethod !== tm) {
+                et.transformationMethod = tm
+                et.setSelection(s, e)
+            }
+        },
+    )
+    val ctx = LocalContext.current
     LaunchedEffect(Unit) {
         delay(250)
-        runCatching { focus.requestFocus() }
+        view?.let { et ->
+            et.requestFocus()
+            ctx.getSystemService(InputMethodManager::class.java)?.showSoftInput(et, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            view?.let { et -> ctx.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(et.windowToken, 0) }
+        }
     }
 }
 
