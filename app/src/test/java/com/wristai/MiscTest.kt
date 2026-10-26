@@ -79,6 +79,20 @@ class MiscTest {
     }
 
     @Test
+    fun htmlImagesAndCentering() {
+        val md = "<p align=\"center\">\n  <img src=\"https://a.com/logo.png\" alt=\"Logo\" width=\"200\">\n</p>\n\n" +
+            "<p align=\"center\">居中文字</p>\n\n" +
+            "[![徽章](https://img.shields.io/x.svg)](https://github.com/x)\n\n" +
+            "<a href=\"https://b.com\">链接</a> 和 `<p>` 代码"
+        val b = MdParser.parse(md)
+        assertEquals(MdBlock.Image("Logo", "https://a.com/logo.png", 200), b[0])
+        assertEquals(MdBlock.Paragraph("居中文字", center = true), b[1])
+        assertEquals(MdBlock.Image("徽章", "https://img.shields.io/x.svg"), b[2])
+        assertEquals(MdBlock.Paragraph("[链接](https://b.com) 和 `<p>` 代码"), b[3])
+        assertEquals(4, b.size)
+    }
+
+    @Test
     fun texToUnicode() {
         assertEquals("1/2", Tex.toUnicode("\\frac{1}{2}"))
         assertEquals("x² + y₁ ≤ √(a+b)", Tex.toUnicode("x^2 + y_1 \\le \\sqrt{a+b}"))

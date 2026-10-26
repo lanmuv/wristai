@@ -12,11 +12,11 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -161,9 +161,11 @@ object ImageLoader {
         MessageDigest.getInstance("SHA-1").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 }
 
+private val MAX_IMAGE_HEIGHT = 260.dp
+
 /** Markdown 里的一张图：加载中占位，失败显示说明文字（点一下重试），成功后点击看大图 */
 @Composable
-fun MdImage(alt: String, url: String) {
+fun MdImage(alt: String, url: String, widthDp: Int? = null) {
     val p = LocalPalette.current
     val overlays = LocalOverlays.current
     val auto = LocalSettings.current.ui.loadImages
@@ -182,18 +184,21 @@ fun MdImage(alt: String, url: String) {
     val label = alt.ifBlank { "图片" }
     val bmp = bitmap
     if (bmp != null) {
-        val maxW = with(LocalDensity.current) { bmp.width.toDp() }
-        Image(
-            bmp,
-            contentDescription = alt,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .widthIn(max = maxW)
-                .fillMaxWidth()
-                .heightIn(max = 260.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .clickable { overlays.push { close -> ImageViewer(bmp, alt, close) } },
-        )
+        // 默认居中：宽度取「可用宽度 / 原图宽度 / HTML width / 高度上限换算的宽度」中最小的，按原比例算高度
+        val native = with(LocalDensity.current) { bmp.width.toDp() }
+        val aspect = bmp.width.toFloat() / bmp.height.coerceAtLeast(1)
+        BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            val w = minOf(maxWidth, native, widthDp?.dp ?: maxWidth, MAX_IMAGE_HEIGHT * aspect)
+            Image(
+                bmp,
+                contentDescription = alt,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .size(w, w / aspect)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { overlays.push { close -> ImageViewer(bmp, alt, close) } },
+            )
+        }
     } else {
         val text = when {
             attempt == 0 -> "🖼 $label · 点按加载"

@@ -57,12 +57,14 @@ import com.wristai.ui.theme.WColors
 @Immutable
 sealed interface MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock
-    data class Paragraph(val text: String) : MdBlock
+    /** [center]：HTML 里用 align="center" / <center> 包起来的段落 */
+    data class Paragraph(val text: String, val center: Boolean = false) : MdBlock
     data class Code(val lang: String, val code: String) : MdBlock
     data class Quote(val blocks: List<MdBlock>) : MdBlock
     data class Item(val marker: String, val indent: Int, val text: String) : MdBlock
     data class Table(val rows: List<List<String>>, val aligns: List<TextAlign>) : MdBlock
-    data class Image(val alt: String, val url: String) : MdBlock
+    /** [width]：HTML <img width> 指定的宽度（按 dp 处理） */
+    data class Image(val alt: String, val url: String, val width: Int? = null) : MdBlock
     data class Math(val tex: String) : MdBlock
     data object Rule : MdBlock
 }
@@ -78,6 +80,15 @@ object MdParser {
 
     /** ![alt](url "title")；url 可以用尖括号包起来 */
     val image = Regex("!\\[([^\\]\\n]*)]\\(\\s*<?([^)\\s>]+)>?(?:\\s+\"[^\"]*\")?\\s*\\)")
+
+    /** [![说明](图片)](链接)：README 徽章常见写法，只显示图片 */
+    private val linkedImage = Regex("\\[!\\[([^\\]\\n]*)]\\(\\s*<?([^)\\s>]+)>?(?:\\s+\"[^\"]*\")?\\s*\\)]\\([^)\\n]*\\)")
+    private val htmlImg = Regex("<img\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val attr = Regex("([a-zA-Z-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))")
+    private val anchor = Regex("<a\\b([^>]*)>(.*?)</a>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    /** 只起排版作用的 HTML 标签：去掉标签、保留里面的内容 */
+    private val wrapper = Regex("</?(?:p|div|center|figure|figcaption|picture|span|section|article)(?:\\s[^>]*)?>|<source\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val centerHint = Regex("^\\s*<(?:center\\b|(?:p|div|figure)\\b[^>]*(?:align\\s*=\\s*[\"']?center|text-align\\s*:\\s*center))", RegexOption.IGNORE_CASE)
 
     private val cache = LruCache<String, List<MdBlock>>(64)
 
@@ -216,21 +227,59 @@ object MdParser {
         return out
     }
 
-    /** 段落里的图片单独成块显示，前后文字仍是段落 */
-    private fun splitImages(text: String): List<MdBlock> {
-        if (!text.contains("![")) return listOf(MdBlock.Paragraph(text))
+    /**
+     * 段落里的图片单独成块（居中显示），前后文字仍是段落。
+     * 同时处理模型常写的 HTML：<p align="center"><img src=… width=…></p>、<a href><img></a>、<center> 等。
+     */
+    private fun splitImages(raw: String): List<MdBlock> {
+        var text = raw
+        val center = centerHint.containsMatchIn(text)
+        if (text.contains('<')) text = outsideCode(text) { seg ->
+            val linked = anchor.replace(seg) { m ->
+                val inner = m.groupValues[2]
+                val href = attrs(m.groupValues[1])["href"]
+                if (inner.contains("<img", ignoreCase = true) || href.isNullOrBlank()) inner else "[${inner.trim()}]($href)"
+            }
+            wrapper.replace(linked, "")
+        }
+        if (!text.contains("![") && !text.contains("<img", ignoreCase = true)) {
+            return if (text.isBlank()) emptyList() else listOf(MdBlock.Paragraph(text.trim(), center))
+        }
+        // 三种写法一起找，按出现位置排序；[![…](…)](…) 内部的 ![…](…) 不重复算
+        val found = (linkedImage.findAll(text).map { it.range to MdBlock.Image(it.groupValues[1].trim(), it.groupValues[2].trim()) } +
+            image.findAll(text).map { it.range to MdBlock.Image(it.groupValues[1].trim(), it.groupValues[2].trim()) } +
+            htmlImg.findAll(text).mapNotNull { m -> htmlImage(m.value)?.let { m.range to it } })
+            .sortedWith(compareBy({ it.first.first }, { -it.first.last }))
         val out = mutableListOf<MdBlock>()
         var last = 0
-        image.findAll(text).forEach { m ->
-            val before = text.substring(last, m.range.first).trim()
-            if (before.isNotEmpty()) out += MdBlock.Paragraph(before)
-            out += MdBlock.Image(m.groupValues[1].trim(), m.groupValues[2].trim())
-            last = m.range.last + 1
+        found.forEach { (range, img) ->
+            if (range.first < last) return@forEach
+            val before = text.substring(last, range.first).trim()
+            if (before.isNotEmpty()) out += MdBlock.Paragraph(before, center)
+            out += img
+            last = range.last + 1
         }
         val rest = text.substring(last).trim()
-        if (rest.isNotEmpty()) out += MdBlock.Paragraph(rest)
+        if (rest.isNotEmpty()) out += MdBlock.Paragraph(rest, center)
         return out
     }
+
+    private fun attrs(tag: String): Map<String, String> = attr.findAll(tag).associate { m ->
+        m.groupValues[1].lowercase() to (m.groups[2] ?: m.groups[3] ?: m.groups[4])!!.value
+    }
+
+    private fun htmlImage(tag: String): MdBlock.Image? {
+        val a = attrs(tag)
+        var src = a["src"]?.trim().orEmpty()
+        if (src.isEmpty()) return null
+        if (src.startsWith("//")) src = "https:$src"
+        val width = a["width"]?.trim()?.removeSuffix("px")?.toIntOrNull()?.takeIf { it > 0 }
+        return MdBlock.Image(a["alt"].orEmpty().trim(), src, width)
+    }
+
+    /** 只改反引号代码以外的部分（`<p>` 这种写在代码里的标签不能删） */
+    private fun outsideCode(text: String, f: (String) -> String): String =
+        text.split('`').mapIndexed { i, seg -> if (i % 2 == 0) f(seg) else seg }.joinToString("`")
 
     private fun cells(line: String) = line.trim().removePrefix("|").removeSuffix("|").split('|').map { it.trim() }
 }
@@ -334,6 +383,14 @@ object MdInline {
                     if (inner.startsWith("http://") || inner.startsWith("https://")) {
                         flush(); link(inner, inner, accent); i = close + 1; continue
                     }
+                    // 行内 <img>（列表、表格里）：显示成链接
+                    if (inner.startsWith("img ", ignoreCase = true)) {
+                        val src = Regex("src\\s*=\\s*[\"']?([^\"'\\s>]+)", RegexOption.IGNORE_CASE).find(inner)?.groupValues?.get(1)
+                        if (src != null) {
+                            val alt = Regex("alt\\s*=\\s*[\"']([^\"']*)", RegexOption.IGNORE_CASE).find(inner)?.groupValues?.get(1).orEmpty()
+                            flush(); link("🖼 " + alt.ifBlank { "图片" }, src, accent); i = close + 1; continue
+                        }
+                    }
                     val tag = inner.lowercase()
                     val style = htmlTags[tag]
                     if (style != null) {
@@ -412,6 +469,17 @@ object MdInline {
                     withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
                         append(render(text.substring(i + 1, end), accent, codeBg))
                     }
+                    i = end + 1
+                    continue
+                }
+            }
+            if (c == '!' && i + 1 < n && text[i + 1] == '[') {
+                // 列表、表格里的行内图片：显示成链接（段落里的图片已单独成块）
+                val close = text.indexOf("](", i + 2)
+                val end = if (close > 0) text.indexOf(')', close + 2) else -1
+                if (close > 0 && end > close) {
+                    flush()
+                    link("🖼 " + text.substring(i + 2, close).ifBlank { "图片" }, text.substring(close + 2, end).trim(), accent)
                     i = end + 1
                     continue
                 }
@@ -500,6 +568,8 @@ private fun MdBlockView(b: MdBlock, fontSize: Int, color: Color, cache: Boolean)
             fontSize = fontSize.sp,
             color = color,
             lineHeight = (fontSize * 1.45).sp,
+            textAlign = if (b.center) TextAlign.Center else TextAlign.Start,
+            modifier = if (b.center) Modifier.fillMaxWidth() else Modifier,
         )
         is MdBlock.Item -> Row(Modifier.padding(start = (b.indent * 10).dp)) {
             Text(
@@ -555,7 +625,7 @@ private fun MdBlockView(b: MdBlock, fontSize: Int, color: Color, cache: Boolean)
             }
         }
         is MdBlock.Table -> MdTable(b, fontSize, cache)
-        is MdBlock.Image -> MdImage(b.alt, b.url)
+        is MdBlock.Image -> MdImage(b.alt, b.url, b.width)
         is MdBlock.Math -> Box(
             Modifier
                 .fillMaxWidth()
