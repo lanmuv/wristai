@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -55,6 +54,7 @@ import com.wristai.ui.common.Pill
 import com.wristai.ui.common.RoundButton
 import com.wristai.ui.common.WIcons
 import com.wristai.ui.common.crownScroll
+import com.wristai.ui.common.horizontalScrollContained
 import com.wristai.ui.common.menu
 import com.wristai.ui.input.TextRequest
 import com.wristai.ui.input.input
@@ -167,7 +167,7 @@ fun ChatScreen(active: Boolean) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                            .horizontalScrollContained(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         // 首尾留白：这一行靠近圆屏底部，两端会被圆角裁掉

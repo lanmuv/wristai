@@ -7,13 +7,13 @@ import android.util.LruCache
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,11 +24,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.Layout
@@ -51,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material.Text
 import com.wristai.WristApp
+import com.wristai.ui.common.horizontalScrollContained
 import com.wristai.ui.theme.LocalPalette
 import com.wristai.ui.theme.WColors
 
@@ -532,6 +535,7 @@ object MdInline {
 }
 
 private val CodeBg = Color(0xFF2A2E35)
+private val MathBg = Color(0xFF1A1D21)
 
 /**
  * [cache]：内容已定稿（不在流式生成中）时缓存解析结果，滑动列表时不重复解析；
@@ -585,17 +589,14 @@ private fun MdBlockView(b: MdBlock, fontSize: Int, color: Color, cache: Boolean)
                 lineHeight = (fontSize * 1.4).sp,
             )
         }
-        is MdBlock.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
-            Box(
-                Modifier
-                    .width(3.dp)
-                    .fillMaxHeight()
-                    .background(accent.copy(alpha = 0.6f)),
-            )
-            Spacer(Modifier.width(6.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                b.blocks.forEach { MdBlockView(it, fontSize, WColors.textDim, cache) }
-            }
+        // 左侧竖线直接画出来，不用 IntrinsicSize 量高度：引用里的图片、表格用了 BoxWithConstraints，不支持固有尺寸测量
+        is MdBlock.Quote -> Column(
+            Modifier
+                .drawBehind { drawRect(accent.copy(alpha = 0.6f), Offset.Zero, Size(3.dp.toPx(), size.height)) }
+                .padding(start = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            b.blocks.forEach { MdBlockView(it, fontSize, WColors.textDim, cache) }
         }
         is MdBlock.Code -> {
             val ctx = LocalContext.current
@@ -615,12 +616,17 @@ private fun MdBlockView(b: MdBlock, fontSize: Int, color: Color, cache: Boolean)
                         modifier = Modifier.padding(start = 8.dp, top = 4.dp),
                     )
                 }
-                Box(
-                    Modifier
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp, vertical = if (b.lang.isNotBlank()) 4.dp else 8.dp),
-                ) {
-                    Text(b.code, fontFamily = FontFamily.Monospace, fontSize = (fontSize - 2).sp, color = Color(0xFFE6E6E6), softWrap = false)
+                Box(Modifier.fillMaxWidth()) {
+                    val sc = rememberScrollState()
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScrollContained(sc)
+                            .padding(horizontal = 8.dp, vertical = if (b.lang.isNotBlank()) 4.dp else 8.dp),
+                    ) {
+                        Text(b.code, fontFamily = FontFamily.Monospace, fontSize = (fontSize - 2).sp, color = Color(0xFFE6E6E6), softWrap = false)
+                    }
+                    EdgeFades(sc, CodeBg)
                 }
             }
         }
@@ -630,17 +636,24 @@ private fun MdBlockView(b: MdBlock, fontSize: Int, color: Color, cache: Boolean)
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFF1A1D21))
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .background(MathBg),
         ) {
-            Text(
-                remember(b.tex) { Tex.toUnicode(b.tex) },
-                fontSize = (fontSize + 1).sp,
-                fontStyle = FontStyle.Italic,
-                color = Color(0xFFE8E0FF),
-                lineHeight = (fontSize * 1.6).sp,
-            )
+            val sc = rememberScrollState()
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScrollContained(sc)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    remember(b.tex) { Tex.toUnicode(b.tex) },
+                    fontSize = (fontSize + 1).sp,
+                    fontStyle = FontStyle.Italic,
+                    color = Color(0xFFE8E0FF),
+                    lineHeight = (fontSize * 1.6).sp,
+                )
+            }
+            EdgeFades(sc, MathBg)
         }
         MdBlock.Rule -> Box(
             Modifier
@@ -653,8 +666,10 @@ private fun MdBlockView(b: MdBlock, fontSize: Int, color: Color, cache: Boolean)
 }
 
 /**
- * 表格：按列对齐的网格。先用固有宽度算出每列宽度（单列最宽 150dp，超出自动换行），
- * 再按列宽排版；表头加底色，格线画在背景上。整体可以横向滑动。
+ * 表格：按列对齐的网格。先用固有宽度算出每列宽度（单列最宽 150dp，超出自动换行）：
+ * - 总宽不到一屏时，多出的宽度平均分给各列，铺满整行；
+ * - 超过一屏时在表格内横向滑动（滑到头不会带动整页翻页），两侧渐隐提示还有内容。
+ * 表头加底色，格线画在背景上。
  */
 @Composable
 private fun MdTable(t: MdBlock.Table, fontSize: Int, cache: Boolean) {
@@ -662,13 +677,14 @@ private fun MdTable(t: MdBlock.Table, fontSize: Int, cache: Boolean) {
     val headerBg = Color(0xFF353A42)
     val line = WColors.divider
     val geo = remember(t) { TableGeometry() }
-    Box(
+    val scroll = rememberScrollState()
+    BoxWithConstraints(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .background(CodeBg)
-            .horizontalScroll(rememberScrollState()),
+            .background(CodeBg),
     ) {
+        val available = constraints.maxWidth
         Layout(
             content = {
                 t.rows.forEachIndexed { r, row ->
@@ -685,17 +701,26 @@ private fun MdTable(t: MdBlock.Table, fontSize: Int, cache: Boolean) {
                     }
                 }
             },
-            modifier = Modifier.drawBehind {
-                if (geo.rowY.isEmpty()) return@drawBehind
-                drawRect(headerBg, Offset.Zero, Size(geo.width.toFloat(), geo.rowY.getOrElse(1) { geo.height }.toFloat()))
-                geo.rowY.drop(1).forEach { y -> drawRect(line, Offset(0f, y.toFloat()), Size(geo.width.toFloat(), 1f)) }
-                geo.colX.drop(1).forEach { x -> drawRect(line, Offset(x.toFloat(), 0f), Size(1f, geo.height.toFloat())) }
-            },
+            modifier = Modifier
+                .horizontalScrollContained(scroll)
+                .drawBehind {
+                    if (geo.rowY.isEmpty()) return@drawBehind
+                    drawRect(headerBg, Offset.Zero, Size(geo.width.toFloat(), geo.rowY.getOrElse(1) { geo.height }.toFloat()))
+                    geo.rowY.drop(1).forEach { y -> drawRect(line, Offset(0f, y.toFloat()), Size(geo.width.toFloat(), 1f)) }
+                    geo.colX.drop(1).forEach { x -> drawRect(line, Offset(x.toFloat(), 0f), Size(1f, geo.height.toFloat())) }
+                },
         ) { measurables, _ ->
             val maxCol = 150.dp.roundToPx()
             val minCol = 24.dp.roundToPx()
             val widths = IntArray(cols) { c ->
                 t.rows.indices.maxOf { r -> measurables[r * cols + c].maxIntrinsicWidth(Constraints.Infinity) }.coerceIn(minCol, maxCol)
+            }
+            // 放得下：把剩余宽度平均分给各列（余数给最后一列），表格铺满整行
+            val natural = widths.sum()
+            if (available != Constraints.Infinity && natural < available) {
+                val extra = available - natural
+                for (c in 0 until cols) widths[c] += extra / cols
+                widths[cols - 1] += extra % cols
             }
             val placeables = measurables.mapIndexed { idx, m ->
                 val w = widths[idx % cols]
@@ -713,6 +738,33 @@ private fun MdTable(t: MdBlock.Table, fontSize: Int, cache: Boolean) {
             layout(width, height) {
                 placeables.forEachIndexed { idx, p -> p.place(colX[idx % cols], rowY[idx / cols]) }
             }
+        }
+        EdgeFades(scroll, CodeBg)
+    }
+}
+
+/** 横向还能滑的一侧加一道渐隐，提示表格 / 代码没显示完 */
+@Composable
+private fun BoxScope.EdgeFades(scroll: ScrollState, bg: Color) {
+    val w = 18.dp
+    if (scroll.canScrollBackward) {
+        Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterStart) {
+            Box(
+                Modifier
+                    .width(w)
+                    .fillMaxHeight()
+                    .background(Brush.horizontalGradient(listOf(bg, Color.Transparent))),
+            )
+        }
+    }
+    if (scroll.canScrollForward) {
+        Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
+            Box(
+                Modifier
+                    .width(w)
+                    .fillMaxHeight()
+                    .background(Brush.horizontalGradient(listOf(Color.Transparent, bg))),
+            )
         }
     }
 }
