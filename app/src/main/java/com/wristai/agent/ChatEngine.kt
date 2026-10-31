@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 
@@ -87,7 +88,12 @@ class ChatEngine(private val app: WristApp) {
     private val _finished = MutableSharedFlow<MessageEntity>(extraBufferCapacity = 2)
     val finished = _finished.asSharedFlow()
 
+    @Volatile
     private var job: Job? = null
+
+    /** 每次开始生成 +1；收尾时只清理属于自己这一轮的界面状态 */
+    @Volatile
+    private var gen = 0L
 
     init {
         scope.launch {
@@ -202,7 +208,21 @@ class ChatEngine(private val app: WristApp) {
     fun stop() {
         _ask.value?.answer?.cancel()
         _ask.value = null
-        job?.cancel()
+        val j = job ?: return
+        if (!j.isActive) return
+        j.cancel()
+        _live.value = _live.value?.copy(phase = "正在停止…")
+        // 兜底：网络调用都已可取消，正常会立刻结束；万一 3 秒后还没退出，先把界面放出来，旧任务稍后自己收尾
+        scope.launch {
+            delay(3000)
+            if (j.isActive && job === j) {
+                Log.w(TAG, "停止超时，强制释放界面")
+                gen++
+                job = null
+                _live.value = null
+                _busy.value = false
+            }
+        }
     }
 
     fun answerAsk(text: String) {
@@ -234,6 +254,7 @@ class ChatEngine(private val app: WristApp) {
      */
     private fun start(prepare: suspend () -> Long?) {
         _busy.value = true
+        val myGen = ++gen
         job = scope.launch(Dispatchers.Default) {
             val sid = try {
                 prepare()
@@ -241,16 +262,16 @@ class ChatEngine(private val app: WristApp) {
                 null
             }
             if (sid == null) {
-                _busy.value = false
+                if (gen == myGen) _busy.value = false
                 return@launch
             }
-            generate(sid)
+            generate(sid, myGen)
         }
     }
 
     // ---------------------------------------------------------------- 生成
 
-    private suspend fun generate(sid: Long) {
+    private suspend fun generate(sid: Long, myGen: Long) {
         val s = settings.current
         val provider = s.provider
         val asstId = db.messages().insert(
@@ -320,9 +341,12 @@ class ChatEngine(private val app: WristApp) {
             withContext(NonCancellable) {
                 finalMsg?.let { db.messages().update(it) }
                 db.sessions().touch(sid)
-                _live.value = null
-                _ask.value = null
-                _busy.value = false
+                // 被强制释放过的旧任务不要清掉新一轮生成的状态
+                if (gen == myGen) {
+                    _live.value = null
+                    _ask.value = null
+                    _busy.value = false
+                }
                 WorkService.stop(app)
             }
         }
@@ -415,17 +439,39 @@ class ChatEngine(private val app: WristApp) {
         val kind = if (tool.name == "web_search") "search" else "tool"
         val title = runCatching { tool.title(args) }.getOrDefault(tool.label)
         acc.phase = "$title…"
-        val stepIndex = acc.addStep(Step(kind, tool.name, title, "进行中…"))
+        val started = SystemClock.elapsedRealtime()
+        val stepIndex = acc.addStep(Step(kind, tool.name, title, "进行中…", text = argsPreview(call.args)))
         val out = try {
-            tool.run(args, ctx)
+            withTimeoutOrNull(tool.timeoutMs) { tool.run(args, ctx) }
+                ?: ToolOutput(
+                    "超时：${tool.timeoutMs / 1000} 秒没有完成。如果是访问网站，可能该网站在国内无法访问，请换一个国内可访问的来源。",
+                    isError = true,
+                    summary = "超时",
+                )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             ToolOutput("工具出错：${e.message ?: e.javaClass.simpleName}", isError = true, summary = e.message.orEmpty().take(40))
         }
-        acc.updateStep(stepIndex, Step(kind, tool.name, title, out.summary.ifBlank { if (out.isError) "失败" else "完成" }, out.isError))
+        acc.updateStep(
+            stepIndex,
+            Step(
+                kind, tool.name, title,
+                detail = out.summary.ifBlank { if (out.isError) "失败" else "完成" },
+                isError = out.isError,
+                text = argsPreview(call.args) + out.content.take(600) + if (out.content.length > 600) "…" else "",
+                ms = SystemClock.elapsedRealtime() - started,
+            ),
+        )
         if (out.sources.isNotEmpty() && kind == "search") acc.addSources(out.sources)
         return ToolResult(call.id, call.name, out.content, out.isError)
+    }
+
+    /** 展开工具步骤时显示的参数（太长截断；没有参数就不显示） */
+    private fun argsPreview(args: String): String {
+        val a = args.trim()
+        if (a.isEmpty() || a == "{}") return ""
+        return "参数：" + a.take(300) + (if (a.length > 300) "…" else "") + "\n\n"
     }
 
     private suspend fun askUser(question: String, options: List<String>): String {
@@ -538,6 +584,9 @@ class ChatEngine(private val app: WristApp) {
         private var thinkStart = 0L
         private var thinkMs = 0L
         private var thinking = false
+        /** 当前思考段在 steps 里的位置，以及它在 reasoning 里的起点 */
+        private var thinkIndex = -1
+        private var segStart = 0
         private var inTokens = 0
         private var outTokens = 0
         var phase = ""
@@ -548,8 +597,12 @@ class ChatEngine(private val app: WristApp) {
 
         fun onReasoning(t: String) {
             if (!thinking) {
+                // 新的一段思考（工具调用前后各算一段），和工具步骤按顺序排在一起
                 thinking = true
                 thinkStart = SystemClock.elapsedRealtime()
+                segStart = reasoning.length
+                steps += Step("think", "think", "思考")
+                thinkIndex = steps.lastIndex
             }
             reasoning.append(t)
             phase = "思考中…"
@@ -566,8 +619,14 @@ class ChatEngine(private val app: WristApp) {
         private fun endThinking() {
             if (thinking) {
                 thinking = false
-                thinkMs += SystemClock.elapsedRealtime() - thinkStart
+                val ms = SystemClock.elapsedRealtime() - thinkStart
+                thinkMs += ms
+                syncThink(ms)
             }
+        }
+
+        private fun syncThink(ms: Long) {
+            if (thinkIndex in steps.indices) steps[thinkIndex] = steps[thinkIndex].copy(len = reasoning.length - segStart, ms = ms)
         }
 
         fun onSearch(query: String) {
@@ -590,7 +649,13 @@ class ChatEngine(private val app: WristApp) {
         fun addSources(list: List<Source>) {
             list.forEach { if (it.url.isNotBlank()) sources.putIfAbsent(it.url, it) }
             val i = steps.indexOfLast { it.kind == "search" && it.name == "native" && it.detail == "进行中…" }
-            if (i >= 0) steps[i] = steps[i].copy(detail = "完成")
+            if (i >= 0) {
+                val shown = list.filter { it.url.isNotBlank() }
+                steps[i] = steps[i].copy(
+                    detail = "${shown.size} 条",
+                    text = shown.take(8).joinToString("\n") { "· " + it.title.take(40) },
+                )
+            }
             publish(force = true)
         }
 
@@ -615,6 +680,7 @@ class ChatEngine(private val app: WristApp) {
             val now = SystemClock.elapsedRealtime()
             if (!force && now - lastPublish < 120) return
             lastPublish = now
+            if (thinking) syncThink(now - thinkStart)
             _live.value = LiveState(
                 sessionId = sid,
                 messageId = msgId,

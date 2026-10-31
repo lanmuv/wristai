@@ -192,7 +192,7 @@ fun ChatScreen(active: Boolean) {
                 }
             }
             if (messages.isEmpty()) {
-                item(key = "welcome") { Welcome(s.quickPhrases.take(3)) { engine.send(it) } }
+                item(key = "welcome") { Welcome(s.quickPhrases.take(2)) { engine.send(it) } }
             }
             item(key = "header") {
                 Header(
@@ -239,16 +239,19 @@ private fun Header(title: String, model: String, effort: String, search: Boolean
 
 @Composable
 private fun Welcome(phrases: List<String>, onPick: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Spacer(Modifier.height(4.dp))
-        Box(
-            Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(LocalAccentBrush.current),
-            contentAlignment = Alignment.Center,
-        ) { Icon(WIcons.Spark, null, Modifier.size(22.dp), tint = Color.White) }
-        Text("有什么可以帮你？", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+    // 列表从底部排起，欢迎区太高时标题会被顶到时间下面：图标缩成标题前的小图标，只放 2 条快捷短语（⚡ 里有全部）
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(LocalAccentBrush.current),
+                contentAlignment = Alignment.Center,
+            ) { Icon(WIcons.Spark, null, Modifier.size(12.dp), tint = Color.White) }
+            Spacer(Modifier.width(6.dp))
+            Text("有什么可以帮你？", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        }
         Text("右滑看会话 · 左滑进设置", fontSize = 10.sp, color = WColors.textFaint)
         phrases.forEach { ph -> Pill(ph) { onPick(ph) } }
     }

@@ -2,6 +2,7 @@ package com.wristai
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
+import com.wristai.agent.Step
 import com.wristai.data.settings.AppSettings
 import com.wristai.data.settings.Effort
 import com.wristai.data.settings.SearchSettings
@@ -10,6 +11,7 @@ import com.wristai.data.settings.Vendor
 import com.wristai.llm.OpenAiChatAdapter
 import com.wristai.llm.parseObj
 import com.wristai.search.SearchClient
+import com.wristai.ui.chat.Process
 import com.wristai.ui.markdown.MdBlock
 import com.wristai.ui.markdown.MdInline
 import com.wristai.ui.markdown.MdParser
@@ -90,6 +92,30 @@ class MiscTest {
         assertEquals(MdBlock.Image("徽章", "https://img.shields.io/x.svg"), b[2])
         assertEquals(MdBlock.Paragraph("[链接](https://b.com) 和 `<p>` 代码"), b[3])
         assertEquals(4, b.size)
+    }
+
+    @Test
+    fun processTimelineSlicesThinkingSegments() {
+        val steps = listOf(
+            Step("think", "think", "思考", len = 3, ms = 2000),
+            Step("tool", "fetch_url", "读取 a.com", "完成", text = "结果", ms = 1500),
+            Step("think", "think", "思考", len = 2, ms = 900),
+        )
+        val items = Process.items(steps, "想一想再想", 0, streaming = false, thinkingNow = false, showReasoning = true)
+        assertEquals(listOf("think", "tool", "think"), items.map { it.kind })
+        assertEquals("想一想", items[0].text)
+        assertEquals("再想", items[2].text)
+        assertEquals("读取 a.com · 完成 · 1.5s", items[1].title)
+        assertEquals("思考 2 段 · 2 秒 · 1 次工具", Process.summary(items))
+        // 关闭「显示思考过程」只剩工具
+        assertEquals(listOf("tool"), Process.items(steps, "想一想再想", 0, false, false, showReasoning = false).map { it.kind })
+        // 老消息：没有思考步骤，整段 reasoning 放最前
+        val legacy = Process.items(listOf(Step("search", "native", "搜索：x", "完成")), "旧思考", 3000, false, false, true)
+        assertEquals(listOf("think", "search"), legacy.map { it.kind })
+        assertEquals("已思考 3 秒", legacy[0].title)
+        // 生成中：最后一段思考是进行中
+        val live = Process.items(steps, "想一想再想", 0, streaming = true, thinkingNow = true, showReasoning = true)
+        assertTrue(live.last().active)
     }
 
     @Test

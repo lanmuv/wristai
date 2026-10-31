@@ -5,6 +5,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -80,6 +87,27 @@ object Http {
             else -> err.jsonPrimitive.contentOrNull
         }
     }.getOrNull()
+}
+
+/**
+ * 可取消的同步请求。OkHttp 的 execute() 是阻塞调用，协程取消（点停止 / 超时）打断不了它，
+ * 网站在国内连不上时会一直卡到连接 / 读超时。这里在协程被取消的瞬间 cancel 掉请求，阻塞的连接和读取立刻抛错返回。
+ * [block] 在 IO 线程里处理响应（可以读响应体）。
+ */
+suspend fun <T> Call.awaitUse(block: (Response) -> T): T = coroutineScope {
+    val call = this@awaitUse
+    val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+        try {
+            awaitCancellation()
+        } finally {
+            call.cancel()
+        }
+    }
+    try {
+        withContext(Dispatchers.IO) { call.execute().use(block) }
+    } finally {
+        watcher.cancel()
+    }
 }
 
 /** 一条 SSE 事件 */

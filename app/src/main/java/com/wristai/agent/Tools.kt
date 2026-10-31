@@ -14,16 +14,25 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
-/** 回答里展示的一个步骤：一次搜索或一次工具调用 */
+/**
+ * 回答过程里的一个步骤，按发生顺序排列：一段思考、一次搜索或一次工具调用。
+ * 思考段不存文字，只存长度 [len]：按顺序切分消息的 reasoning 字段即可还原，避免同一段思考在库里存两份。
+ */
 @Immutable
 @Serializable
 data class Step(
-    /** "search" | "tool" */
+    /** "think" | "search" | "tool" */
     val kind: String,
     val name: String,
     val title: String,
     val detail: String = "",
     val isError: Boolean = false,
+    /** 展开后显示的内容：工具的参数和结果摘录 */
+    val text: String = "",
+    /** 耗时（毫秒） */
+    val ms: Long = 0,
+    /** 思考段在 reasoning 里的字符数 */
+    val len: Int = 0,
 )
 
 data class ToolOutput(
@@ -48,6 +57,9 @@ interface AgentTool {
     val label: String
     val description: String
     val parameters: JsonObject
+    /** 单次调用的时间上限：超时视为失败交还给模型，不让整个回答卡住（ask_user 等用户作答，不限时） */
+    val timeoutMs: Long get() = 30_000L
+
     /** 生成步骤卡片标题，例如「读取网页 example.com」 */
     fun title(args: JsonObject): String = label
     suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput

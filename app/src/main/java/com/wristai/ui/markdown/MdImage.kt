@@ -11,7 +11,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -44,6 +46,7 @@ import androidx.wear.compose.material.Text
 import com.wristai.WristApp
 import com.wristai.agent.tools.FetchUrlTool
 import com.wristai.llm.Http
+import com.wristai.llm.awaitUse
 import com.wristai.ui.common.LocalOverlays
 import com.wristai.ui.common.LocalSettings
 import com.wristai.ui.theme.LocalPalette
@@ -52,6 +55,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -77,63 +87,98 @@ object ImageLoader {
 
     fun cached(url: String): ImageBitmap? = mem.get(url)
 
+    /** 整个加载（含重定向）最多等这么久：国内连不上的图床不至于一直转圈 */
+    private const val TIMEOUT_MS = 20_000L
+
     suspend fun load(url: String): ImageBitmap {
         mem.get(url)?.let { return it }
         val lock = synchronized(locks) { locks.getOrPut(url) { Mutex() } }
         return lock.withLock {
-            mem.get(url) ?: withContext(Dispatchers.IO) { decode(bytesOf(url)) }.also { mem.put(url, it) }
+            mem.get(url) ?: run {
+                val bytes = withTimeoutOrNull(TIMEOUT_MS) { bytesOf(url) }
+                    ?: throw IOException("超时，该图片地址可能在国内无法访问")
+                withContext(Dispatchers.Default) { decode(bytes) }.also { mem.put(url, it) }
+            }
         }
     }
 
-    private fun bytesOf(url: String): ByteArray {
+    /** 把各种异常变成手表上看得懂的一句话 */
+    fun describe(e: Throwable): String = when (e) {
+        is UnknownHostException -> "域名无法解析，网络不通或地址有误"
+        is SocketTimeoutException -> "连接超时，该网站可能在国内无法访问"
+        is ConnectException -> "连接失败，该网站可能在国内无法访问"
+        is SSLException -> "安全连接失败"
+        else -> e.message?.takeIf { it.isNotBlank() } ?: "加载失败"
+    }
+
+    private suspend fun bytesOf(url: String): ByteArray {
         if (url.startsWith("data:image/")) {
             val comma = url.indexOf(',')
             require(comma > 0 && url.substring(0, comma).endsWith(";base64")) { "不支持的图片数据" }
             return Base64.decode(url.substring(comma + 1), Base64.DEFAULT)
         }
         val file = File(dir, sha1(url))
-        if (file.exists()) {
-            file.setLastModified(System.currentTimeMillis())
-            return file.readBytes()
-        }
+        withContext(Dispatchers.IO) {
+            if (file.exists()) {
+                file.setLastModified(System.currentTimeMillis())
+                file.readBytes()
+            } else {
+                null
+            }
+        }?.let { return it }
         val bytes = download(url.toHttpUrlOrNull() ?: throw IllegalArgumentException("图片地址无效"))
-        runCatching {
-            file.writeBytes(bytes)
-            trimDisk()
+        withContext(Dispatchers.IO) {
+            runCatching {
+                file.writeBytes(bytes)
+                trimDisk()
+            }
         }
         return bytes
     }
 
-    private fun download(start: HttpUrl): ByteArray {
+    private suspend fun download(start: HttpUrl): ByteArray {
         var url = start
         repeat(5) {
             require(url.isHttps || url.scheme == "http") { "只支持 http/https 图片" }
-            require(FetchUrlTool.isPublic(url.host)) { "不加载内网地址的图片" }
+            val host = url.host
+            require(withContext(Dispatchers.IO) { FetchUrlTool.isPublic(host) }) { "不加载内网地址的图片" }
             val req = Request.Builder().url(url)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36")
                 .header("Accept", "image/webp,image/png,image/jpeg,image/*;q=0.8")
                 .build()
-            Http.noRedirect.newCall(req).execute().use { resp ->
+            val current = url
+            val result: Pair<HttpUrl?, ByteArray?> = Http.noRedirect.newCall(req).awaitUse { resp ->
                 if (resp.isRedirect) {
-                    url = resp.header("Location")?.let { url.resolve(it) } ?: throw IllegalStateException("重定向地址无效")
-                    return@use
+                    return@awaitUse (resp.header("Location")?.let { current.resolve(it) } ?: throw IOException("重定向地址无效")) to null
                 }
-                if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-                val body = resp.body ?: throw IllegalStateException("空响应")
-                if (body.contentLength() > MAX_BYTES) throw IllegalStateException("图片太大")
+                if (!resp.isSuccessful) {
+                    throw IOException(
+                        when (resp.code) {
+                            403 -> "HTTP 403：网站禁止外部引用这张图"
+                            404 -> "HTTP 404：图片不存在"
+                            else -> "HTTP ${resp.code}"
+                        },
+                    )
+                }
+                val body = resp.body ?: throw IOException("空响应")
+                val type = body.contentType()?.toString().orEmpty()
+                if (type.startsWith("text/html")) throw IOException("这是网页地址，不是图片直链")
+                if (body.contentLength() > MAX_BYTES) throw IOException("图片太大")
                 val source = body.source()
                 source.request(MAX_BYTES + 1)
-                if (source.buffer.size > MAX_BYTES) throw IllegalStateException("图片太大")
-                return source.buffer.readByteArray()
+                if (source.buffer.size > MAX_BYTES) throw IOException("图片太大")
+                null to source.buffer.readByteArray()
             }
+            result.second?.let { return it }
+            url = result.first ?: throw IOException("重定向地址无效")
         }
-        throw IllegalStateException("重定向次数过多")
+        throw IOException("重定向次数过多")
     }
 
     private fun decode(bytes: ByteArray): ImageBitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw IllegalStateException("不支持的图片格式")
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw IllegalStateException("不支持的图片格式（如 SVG）")
         var sample = 1
         while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= MAX_SIDE) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
@@ -176,9 +221,13 @@ fun MdImage(alt: String, url: String, widthDp: Int? = null) {
     LaunchedEffect(url, attempt) {
         if (bitmap != null || attempt == 0) return@LaunchedEffect
         error = null
-        runCatching { ImageLoader.load(url) }
-            .onSuccess { bitmap = it }
-            .onFailure { error = it.message ?: "加载失败" }
+        try {
+            bitmap = ImageLoader.load(url)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            error = ImageLoader.describe(e)
+        }
     }
 
     val label = alt.ifBlank { "图片" }
@@ -200,21 +249,40 @@ fun MdImage(alt: String, url: String, widthDp: Int? = null) {
             )
         }
     } else {
-        val text = when {
-            attempt == 0 -> "🖼 $label · 点按加载"
-            error != null -> "🖼 $label（${error}，点按重试）"
-            else -> "🖼 $label · 加载中…"
-        }
-        Box(
+        val host = remember(url) { url.toHttpUrlOrNull()?.host.orEmpty() }
+        val err = error
+        Column(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .background(Color(0xFF1A1D21))
-                .clickable(enabled = attempt == 0 || error != null) { attempt++ }
-                .padding(horizontal = 10.dp, vertical = 12.dp),
-            contentAlignment = Alignment.Center,
+                .clickable(enabled = attempt == 0 || err != null) { attempt++ }
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(text, fontSize = 11.sp, color = if (error != null) WColors.textFaint else p.accent, textAlign = TextAlign.Center, maxLines = 3)
+            when {
+                attempt == 0 -> Text("🖼 $label · 点按加载", fontSize = 11.sp, color = p.accent, textAlign = TextAlign.Center, maxLines = 2)
+                err != null -> {
+                    // 失败：说明原因 + 明显的重试按钮（整块都可以点）
+                    Text("⚠ 图片加载失败", fontSize = 12.sp, color = WColors.error)
+                    Text(err, fontSize = 10.sp, color = WColors.textDim, textAlign = TextAlign.Center, maxLines = 3)
+                    if (host.isNotEmpty()) Text(host, fontSize = 9.sp, color = WColors.textFaint, maxLines = 1)
+                    Text(
+                        "↻ 重试",
+                        fontSize = 12.sp,
+                        color = Color.Black,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(p.accent)
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                    )
+                }
+                else -> {
+                    Text("🖼 $label · 加载中…", fontSize = 11.sp, color = p.accent, textAlign = TextAlign.Center, maxLines = 2)
+                    if (host.isNotEmpty()) Text(host, fontSize = 9.sp, color = WColors.textFaint, maxLines = 1)
+                }
+            }
         }
     }
 }

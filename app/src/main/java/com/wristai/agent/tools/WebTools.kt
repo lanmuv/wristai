@@ -6,6 +6,7 @@ import com.wristai.agent.ToolOutput
 import com.wristai.agent.argStr
 import com.wristai.agent.schema
 import com.wristai.llm.Http
+import com.wristai.llm.awaitUse
 import com.wristai.llm.Source
 import com.wristai.llm.arr
 import com.wristai.llm.obj
@@ -13,8 +14,10 @@ import com.wristai.llm.objects
 import com.wristai.llm.parseObj
 import com.wristai.llm.str
 import com.wristai.search.SearchClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -29,75 +32,92 @@ import java.net.InetAddress
 object FetchUrlTool : AgentTool {
     override val name = "fetch_url"
     override val label = "读取网页"
-    override val description = "抓取一个公开网页并返回正文文本（去掉导航、脚本等，最多约 3 万字）。用于阅读搜索结果、新闻、文档详情。只支持 http/https 公网地址。"
+    override val description = "抓取一个公开网页并返回正文文本（去掉导航、脚本等，最多约 3 万字），并列出页面里的图片直链。" +
+        "用于阅读搜索结果、新闻、文档详情，或从网页里找图片地址。只支持 http/https 公网地址；国内无法访问的网站（维基百科、谷歌等）会超时，不要尝试。"
     override val parameters = schema(Triple("url", "string", "网页地址"))
+    override val timeoutMs = 40_000L
 
     private const val MAX_BYTES = 4_000_000L
     private const val MAX_CHARS = 30_000
     private const val DEEPSEEK_FETCH = "https://api.deepseek.com/v1/tools/fetch"
+    /** DeepSeek Fetch 最多等这么久，超时就改本地抓取，留出剩下的时间 */
+    private const val DEEPSEEK_BUDGET_MS = 15_000L
 
     override fun title(args: JsonObject) = "读取 ${args.argStr("url").toHttpUrlOrNull()?.host ?: "网页"}"
 
-    override suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput = withContext(Dispatchers.IO) {
-        var url = args.argStr("url").trim().toHttpUrlOrNull() ?: return@withContext ToolOutput("网址无效", isError = true)
-        if (!isPublic(url.host)) return@withContext ToolOutput("不允许访问内网地址", isError = true)
+    override suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput {
+        var url = args.argStr("url").trim().toHttpUrlOrNull() ?: return ToolOutput("网址无效", isError = true)
+        if (!isPublicAsync(url.host)) return ToolOutput("不允许访问内网地址", isError = true)
         val dsKey = ctx.settings.deepseekKey
         if (ctx.settings.agent.deepseekFetch && dsKey.isNotBlank()) {
-            runCatching { deepseekFetch(url.toString(), dsKey) }
-                .onFailure { android.util.Log.w("WristAI", "DeepSeek Fetch 失败，改用本地抓取", it) }
-                .getOrNull()?.let { return@withContext it }
+            val viaDs = withTimeoutOrNull(DEEPSEEK_BUDGET_MS) {
+                try {
+                    deepseekFetch(url.toString(), dsKey)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("WristAI", "DeepSeek Fetch 失败，改用本地抓取", e)
+                    null
+                }
+            }
+            if (viaDs != null) return viaDs
         }
         repeat(5) {
-            if (!isPublic(url.host)) return@withContext ToolOutput("不允许访问内网地址", isError = true)
+            if (!isPublicAsync(url.host)) return ToolOutput("不允许访问内网地址", isError = true)
             val req = Request.Builder().url(url)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36")
                 .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
                 .build()
-            Http.noRedirect.newCall(req).execute().use { resp ->
+            val current = url
+            val (next, out) = Http.noRedirect.newCall(req).awaitUse { resp ->
                 if (resp.isRedirect) {
-                    url = resp.header("Location")?.let { url.resolve(it) }
-                        ?: return@withContext ToolOutput("重定向地址无效", isError = true)
-                    return@use
-                }
-                if (!resp.isSuccessful) return@withContext ToolOutput("HTTP ${resp.code}", isError = true, summary = "HTTP ${resp.code}")
-                val body = resp.body ?: return@withContext ToolOutput("空响应", isError = true)
-                val type = body.contentType()?.toString().orEmpty()
-                val source = body.source()
-                source.request(MAX_BYTES)
-                val bytes = source.buffer.let { b -> b.readByteArray(minOf(b.size, MAX_BYTES)) }
-                val text = if (type.contains("html") || type.isEmpty()) {
-                    extract(bytes, url.toString())
+                    val loc = resp.header("Location")?.let { current.resolve(it) }
+                    loc to if (loc == null) ToolOutput("重定向地址无效", isError = true) else null
                 } else {
-                    bytes.toString(Charsets.UTF_8)
+                    null to read(resp, current.toString(), current.host)
                 }
-                val clipped = text.take(MAX_CHARS)
-                return@withContext ToolOutput(
-                    clipped + if (text.length > MAX_CHARS) "\n…（已截断）" else "",
-                    summary = "${text.length} 字",
-                    sources = listOf(Source(url.host, url.toString())),
-                )
             }
+            if (out != null) return out
+            url = next ?: return ToolOutput("重定向地址无效", isError = true)
         }
-        ToolOutput("重定向次数过多", isError = true)
+        return ToolOutput("重定向次数过多", isError = true)
     }
 
-    /** DeepSeek Fetch API：服务端抓取并转成 Markdown。拿不到正文时返回 null，交给本地抓取 */
-    private fun deepseekFetch(url: String, key: String): ToolOutput? {
+    private fun read(resp: okhttp3.Response, url: String, host: String): ToolOutput {
+        if (!resp.isSuccessful) return ToolOutput("HTTP ${resp.code}", isError = true, summary = "HTTP ${resp.code}")
+        val body = resp.body ?: return ToolOutput("空响应", isError = true)
+        val type = body.contentType()?.toString().orEmpty()
+        if (type.startsWith("image/")) {
+            return ToolOutput("这个地址本身就是图片，可以直接用 ![图片]($url) 展示", summary = "图片")
+        }
+        val source = body.source()
+        source.request(MAX_BYTES)
+        val bytes = source.buffer.let { b -> b.readByteArray(minOf(b.size, MAX_BYTES)) }
+        val text = if (type.contains("html") || type.isEmpty()) extract(bytes, url) else bytes.toString(Charsets.UTF_8)
+        return ToolOutput(
+            text.take(MAX_CHARS) + if (text.length > MAX_CHARS) "\n…（已截断）" else "",
+            summary = "${text.length} 字",
+            sources = listOf(Source(host, url)),
+        )
+    }
+
+    /** DeepSeek Fetch API：服务端抓取并转成 Markdown（含图片链接）。拿不到正文时返回 null，交给本地抓取 */
+    private suspend fun deepseekFetch(url: String, key: String): ToolOutput? {
         val body = buildJsonObject { put("url", url) }.toString().toRequestBody(Http.JSON_MEDIA)
         val req = Request.Builder().url(DEEPSEEK_FETCH).header("Authorization", "Bearer $key").post(body).build()
-        return Http.client.newCall(req).execute().use { resp ->
+        val o = Http.client.newCall(req).awaitUse { resp ->
             if (!resp.isSuccessful) throw Http.errorOf(resp)
-            val o = parseObj(resp.body?.string().orEmpty()) ?: return null
-            val content = o.str("content").orEmpty().trim()
-            if (content.isEmpty()) return null
-            val title = o.str("title").orEmpty().trim()
-            val text = if (title.isNotEmpty()) "标题：$title\n\n$content" else content
-            ToolOutput(
-                text.take(MAX_CHARS) + if (text.length > MAX_CHARS) "\n…（已截断）" else "",
-                summary = "${text.length} 字",
-                sources = listOf(Source(title.ifEmpty { url.toHttpUrlOrNull()?.host ?: url }, url)),
-            )
-        }
+            parseObj(resp.body?.string().orEmpty())
+        } ?: return null
+        val content = o.str("content").orEmpty().trim()
+        if (content.isEmpty()) return null
+        val title = o.str("title").orEmpty().trim()
+        val text = if (title.isNotEmpty()) "标题：$title\n\n$content" else content
+        return ToolOutput(
+            text.take(MAX_CHARS) + if (text.length > MAX_CHARS) "\n…（已截断）" else "",
+            summary = "${text.length} 字",
+            sources = listOf(Source(title.ifEmpty { url.toHttpUrlOrNull()?.host ?: url }, url)),
+        )
     }
 
     private fun extract(bytes: ByteArray, baseUrl: String): String {
@@ -111,7 +131,27 @@ object FetchUrlTool : AgentTool {
         }
         val body = if (lines.sumOf { it.length } >= 200) lines.joinToString("\n") else root.text()
         val title = doc.title().trim()
-        return if (title.isNotEmpty()) "标题：$title\n\n$body" else body
+        // 页面里的图片直链：模型要给用户看图时可以直接引用（跳过图标、头像这类小图）
+        val images = root.select("img").asSequence()
+            .mapNotNull { img ->
+                val src = listOf("data-original", "data-src", "src").firstNotNullOfOrNull { a -> img.absUrl(a).takeIf { it.startsWith("http") } }
+                    ?: return@mapNotNull null
+                val w = img.attr("width").toIntOrNull()
+                if (w != null && w < 80) return@mapNotNull null
+                if (src.contains("icon", ignoreCase = true) || src.contains("logo", ignoreCase = true) || src.endsWith(".svg") || src.endsWith(".gif")) return@mapNotNull null
+                img.attr("alt").trim().take(30) to src
+            }
+            .distinctBy { it.second }
+            .take(8)
+            .toList()
+        return buildString {
+            if (title.isNotEmpty()) append("标题：").append(title).append("\n\n")
+            append(body)
+            if (images.isNotEmpty()) {
+                append("\n\n页面中的图片（可用 ![说明](地址) 直接展示给用户）：\n")
+                images.forEach { (alt, src) -> append("- ").append(alt.ifBlank { "图片" }).append("：").append(src).append('\n') }
+            }
+        }
     }
 
     internal fun isPublic(host: String): Boolean = runCatching {
@@ -119,6 +159,8 @@ object FetchUrlTool : AgentTool {
             a.isLoopbackAddress || a.isSiteLocalAddress || a.isLinkLocalAddress || a.isAnyLocalAddress
         }
     }.getOrDefault(false)
+
+    private suspend fun isPublicAsync(host: String) = withContext(Dispatchers.IO) { isPublic(host) }
 }
 
 object WebSearchTool : AgentTool {
@@ -178,11 +220,15 @@ object WeatherTool : AgentTool {
 
     private fun JsonObject.num(k: String): Double? = (this[k] as? JsonPrimitive)?.doubleOrNull
 
-    private fun getJson(url: String): JsonObject? = runCatching {
-        Http.client.newCall(Request.Builder().url(url).build()).execute().use { r ->
+    private suspend fun getJson(url: String): JsonObject? = try {
+        Http.client.newCall(Request.Builder().url(url).build()).awaitUse { r ->
             if (r.isSuccessful) parseObj(r.body?.string().orEmpty()) else null
         }
-    }.getOrNull()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
 
     private fun desc(code: Double?): String = when (code?.toInt()) {
         0 -> "晴"

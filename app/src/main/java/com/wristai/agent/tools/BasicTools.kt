@@ -116,6 +116,7 @@ object DeviceTool : AgentTool {
 }
 
 object AskUserTool : AgentTool {
+    override val timeoutMs = Long.MAX_VALUE
     override val name = "ask_user"
     override val label = "向你提问"
     override val description = "信息不足、需求有歧义或需要用户做选择时，向用户提问并给出 2-4 个简短选项（用户也可以自己说）。能从上下文推断的事不要问。"

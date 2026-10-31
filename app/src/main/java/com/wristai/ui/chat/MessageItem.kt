@@ -89,18 +89,18 @@ fun AssistantMessage(
             .combinedClickable(onClick = {}, onLongClick = onLongClick),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        if (s.ui.showReasoning && reasoning.isNotBlank()) {
-            Reasoning(msg.id, reasoning, live?.reasoningMs ?: msg.reasoningMs, live?.thinking == true)
+        val items = remember(steps, reasoning, live?.reasoningMs, live?.thinking, s.ui.showReasoning) {
+            Process.items(steps, reasoning, live?.reasoningMs ?: msg.reasoningMs, streaming, live?.thinking == true, s.ui.showReasoning)
         }
-        if (steps.isNotEmpty()) StepsView(steps)
+        ProcessView(msg.id, items, streaming)
+        // 状态提示只在时间线上没有「进行中」的条目时显示，避免和步骤重复（「正在停止…」总是显示）
         val phase = live?.phase.orEmpty()
+        val showPhase = streaming && (items.none { it.active } || phase == "正在停止…")
         if (content.isNotBlank()) {
             Markdown(content, cache = !streaming)
-        } else if (streaming) {
+            if (showPhase && phase.isNotBlank() && !phase.startsWith("回答")) Text(phase, fontSize = 11.sp, color = WColors.textDim)
+        } else if (showPhase) {
             Text(phase.ifBlank { "思考中…" }, fontSize = 12.sp, color = WColors.textDim)
-        }
-        if (streaming && content.isNotBlank() && phase.isNotBlank() && !phase.startsWith("回答")) {
-            Text(phase, fontSize = 11.sp, color = WColors.textDim)
         }
         when (msg.status) {
             MsgStatus.ERROR -> if (!streaming) {
@@ -135,64 +135,6 @@ fun AssistantMessage(
                     Spacer(Modifier.width(6.dp))
                     Text("↑${tokens(msg.inputTokens)} ↓${tokens(msg.outputTokens)}", fontSize = 10.sp, color = WColors.textFaint)
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun Reasoning(id: Long, text: String, ms: Long, thinking: Boolean) {
-    var open by rememberSaveable(id) { mutableStateOf(false) }
-    val p = LocalPalette.current
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xFF15181C))
-            .clickable { open = !open }
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(WIcons.Brain, null, Modifier.size(14.dp), tint = p.accent)
-            Spacer(Modifier.width(4.dp))
-            Text(
-                if (thinking) "思考中 ${ms / 1000}s" else "已思考 ${(ms / 1000).coerceAtLeast(1)} 秒",
-                fontSize = 11.sp,
-                color = WColors.textDim,
-            )
-            Spacer(Modifier.weight(1f))
-            Text(if (open) "收起" else "展开", fontSize = 10.sp, color = WColors.textFaint)
-        }
-        if (open) {
-            // 思考还在进行时只显示末尾一段：几万字的思考每 0.1 秒整段重排会很卡
-            val shown = if (thinking && text.length > 1500) "…" + text.takeLast(1500) else text
-            Text(shown.trim(), fontSize = 11.sp, lineHeight = 16.sp, color = WColors.textDim)
-        } else if (thinking) {
-            Text(text.takeLast(80).replace('\n', ' '), fontSize = 10.sp, color = WColors.textFaint, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-    }
-}
-
-@Composable
-private fun StepsView(steps: List<Step>) {
-    val p = LocalPalette.current
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        steps.forEach { st ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    if (st.kind == "search") WIcons.Globe else WIcons.Bolt,
-                    null,
-                    Modifier.size(12.dp),
-                    tint = if (st.isError) WColors.error else p.accent,
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    st.title + if (st.detail.isNotBlank()) " · ${st.detail}" else "",
-                    fontSize = 11.sp,
-                    color = if (st.isError) WColors.error else WColors.textDim,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
         }
     }

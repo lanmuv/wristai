@@ -7,6 +7,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
@@ -24,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -74,7 +77,16 @@ fun AppRoot(permissions: Permissions) {
                         else -> SettingsScreen(active)
                     }
                 }
-                if (settings.ui.showTime && overlays.isEmpty) TimeText()
+                if (settings.ui.showTime && overlays.isEmpty) {
+                    // 时间下面垫一层渐变，滚上来的文字淡出，不和时间叠在一起
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(34.dp)
+                            .background(Brush.verticalGradient(listOf(Color.Black, Color.Black.copy(alpha = 0.85f), Color.Transparent))),
+                    )
+                    TimeText()
+                }
                 OverlayLayer(overlays)
                 VoiceOverlay(mic, onFinish = { app.voice.finishListening() }, onCancel = { app.voice.cancelListening() })
                 ToastHost()

@@ -5,6 +5,7 @@ import com.wristai.data.settings.SearchEngine
 import com.wristai.llm.Http
 import com.wristai.llm.LlmException
 import com.wristai.llm.arr
+import com.wristai.llm.awaitUse
 import com.wristai.llm.obj
 import com.wristai.llm.objects
 import com.wristai.llm.parseObj
@@ -76,7 +77,7 @@ object SearchClient {
                 )
                 .build()
         }
-        val body = Http.client.newCall(req).execute().use { resp ->
+        val body = Http.client.newCall(req).awaitUse { resp ->
             if (!resp.isSuccessful) throw Http.errorOf(resp)
             resp.body?.string().orEmpty()
         }
