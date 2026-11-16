@@ -167,7 +167,7 @@ private fun ProcRow(msgId: Long, index: Int, item: ProcItem) {
             Icon(
                 when (item.kind) {
                     "think" -> WIcons.Brain
-                    "search" -> WIcons.Globe
+                    "search", "web" -> WIcons.Globe
                     else -> WIcons.Bolt
                 },
                 null,

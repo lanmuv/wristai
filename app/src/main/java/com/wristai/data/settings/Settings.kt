@@ -123,8 +123,8 @@ data class Persona(
 @Immutable
 @Serializable
 data class VoiceSettings(
-    val stt: String = "siliconflow",
-    val tts: String = "system",
+    val stt: String = "deepseek",
+    val tts: String = "deepseek",
     /** 平台 id -> 字段名 -> 值 */
     val creds: Map<String, Map<String, String>> = emptyMap(),
     val autoRead: Boolean = false,
@@ -205,6 +205,17 @@ data class AppSettings(
                 s = s.copy(search = se.copy(engine = SearchEngine.DEEPSEEK))
             }
         }
+        if (s.v < 4 && s.deepseekKey.isNotBlank()) {
+            // DeepSeek 上线了识别和朗读：还没配置识别 Key 的、朗读仍是「系统自带」默认值的，改用 DeepSeek
+            val vs = s.voice
+            val sttReady = vs.stt == "system" || vs.creds[vs.stt]?.values?.any { it.isNotBlank() } == true
+            s = s.copy(
+                voice = vs.copy(
+                    stt = if (sttReady) vs.stt else "deepseek",
+                    tts = if (vs.tts == "system") "deepseek" else vs.tts,
+                ),
+            )
+        }
         return s.copy(v = CURRENT_VERSION)
     }
 
@@ -216,4 +227,4 @@ data class AppSettings(
     }
 }
 
-const val CURRENT_VERSION = 3
+const val CURRENT_VERSION = 4

@@ -43,6 +43,9 @@ sealed interface LlmEvent {
     data class SearchStarted(val query: String = "") : LlmEvent
     data class SearchQuery(val query: String) : LlmEvent
     data class Sources(val sources: List<Source>) : LlmEvent
+    /** 服务端工具的一步（DeepSeek 联网：搜索 / 打开网页 / 页内查找 / 读取链接），结果稍后由 [ServerStepDone] 给出 */
+    data class ServerStep(val id: String, val kind: String, val title: String) : LlmEvent
+    data class ServerStepDone(val id: String, val detail: String, val isError: Boolean = false, val text: String = "") : LlmEvent
     data class ToolCall(val id: String, val name: String, val args: String) : LlmEvent
     data class Usage(val input: Int, val output: Int) : LlmEvent
     /** 本次请求结束：raw 为协议原生的 assistant 内容，供工具循环回传 */

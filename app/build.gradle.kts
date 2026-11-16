@@ -29,7 +29,7 @@ android {
         targetSdk = 30
         versionCode = versionProps.getProperty("versionCode").toInt()
         versionName = versionProps.getProperty("versionName")
-        buildConfigField("String", "UPDATE_BASE", "\"https://muvmu.cn-nb1.rains3.com/wristai/\"")
+        buildConfigField("String", "UPDATE_BASE", "\"https://mumu.cn-nb2.rains3.com/wristai/\"")
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=none") }

@@ -32,7 +32,7 @@ object Caps {
     }
 
     fun nativeSearchName(p: ProviderConfig): String = when {
-        p.protocol == Protocol.ANTHROPIC && p.vendor == Vendor.DEEPSEEK -> "DeepSeek 服务器搜索"
+        p.protocol == Protocol.ANTHROPIC && p.vendor == Vendor.DEEPSEEK -> "DeepSeek 联网搜索"
         p.protocol == Protocol.GEMINI -> "Google 搜索"
         p.vendor == Vendor.QWEN -> "通义联网"
         p.vendor == Vendor.KIMI -> "Kimi 联网"

@@ -23,6 +23,14 @@ object VoicePlatforms {
     val all: List<VoicePlatform> = listOf(
         VoicePlatform("system", "系统自带", emptyList(), stt = true, tts = true, note = "使用手表系统的语音识别 / 朗读引擎（国行手表可能没有）"),
         VoicePlatform(
+            "deepseek", "DeepSeek",
+            listOf(
+                Field("apiKey", "API Key（留空则用 DeepSeek 服务商的 Key）", secret = true),
+                Field("voice", "音色", default = "stella", options = listOf("stella" to "Stella · 女声", "tide" to "Tide · 男声")),
+            ),
+            stt = true, tts = true, note = "官方识别 + 朗读，直接用 DeepSeek 的 Key；朗读不支持调语速",
+        ),
+        VoicePlatform(
             "siliconflow", "硅基流动",
             listOf(
                 Field("apiKey", "API Key", secret = true),

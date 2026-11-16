@@ -4,7 +4,7 @@
 
 ## 安装
 
-手表浏览器打开 <https://muvmu.cn-nb1.rains3.com/wristai/latest.apk> 下载安装；之后可在 设置 → 关于与更新 里一键更新。
+手表浏览器打开 <https://mumu.cn-nb2.rains3.com/wristai/latest.apk> 下载安装；之后可在 设置 → 关于与更新 里一键更新。
 
 ## 操作
 

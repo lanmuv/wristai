@@ -1,5 +1,5 @@
 #!/bin/sh
-# 在构建服务器上执行：把 release APK 和 latest.json 上传到 S3（rclone 远端 rains3:，凭据只在服务器上）。
+# 在构建服务器上执行：把 release APK 和 latest.json 上传到 S3（rclone 远端 rains3b: 新桶、rains3: 旧桶，凭据只在服务器上）。
 # 用法：scripts/release.sh "更新说明"
 set -e
 cd "$(dirname "$0")/.."
@@ -17,9 +17,16 @@ vc, vn, name, sha, size, notes = sys.argv[1:7]
 print(json.dumps({"versionCode": int(vc), "versionName": vn, "apk": name,
                   "sha256": sha, "size": int(size), "notes": notes}, ensure_ascii=False))
 PY
-rclone copyto "$APK" "rains3:muvmu/wristai/$NAME"
-rclone copyto "$APK" "rains3:muvmu/wristai/latest.apk"
-rclone copyto /tmp/wristai-latest.json "rains3:muvmu/wristai/latest.json"
+# 主发布地址：新桶 mumu（cn-nb2，只有 wristai/ 前缀公开可读）
+rclone copyto "$APK" "rains3b:mumu/wristai/$NAME"
+rclone copyto "$APK" "rains3b:mumu/wristai/latest.apk"
+rclone copyto /tmp/wristai-latest.json "rains3b:mumu/wristai/latest.json"
+# 过渡：0.5.0 及以前的版本还在旧桶检查更新，同步一份让它们能升级到新地址的版本
+{
+  rclone copyto "$APK" "rains3:muvmu/wristai/$NAME" &&
+  rclone copyto "$APK" "rains3:muvmu/wristai/latest.apk" &&
+  rclone copyto /tmp/wristai-latest.json "rains3:muvmu/wristai/latest.json"
+} || echo "（旧桶同步失败，忽略）"
 echo "已发布 $VN ($VC)"
-echo "https://muvmu.cn-nb1.rains3.com/wristai/latest.apk"
-echo "https://muvmu.cn-nb1.rains3.com/wristai/$NAME"
+echo "https://mumu.cn-nb2.rains3.com/wristai/latest.apk"
+echo "https://mumu.cn-nb2.rains3.com/wristai/$NAME"

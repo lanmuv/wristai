@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -34,6 +35,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import android.os.SystemClock
+import com.wristai.ui.markdown.warmMarkdown
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,7 +67,9 @@ import com.wristai.ui.input.input
 import com.wristai.ui.theme.LocalAccentBrush
 import com.wristai.ui.theme.LocalPalette
 import com.wristai.ui.theme.WColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
@@ -99,6 +107,30 @@ fun ChatScreen(active: Boolean) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val atBottom by remember { derivedStateOf { listState.firstVisibleItemIndex <= 1 } }
+
+    // 后台预热最近消息的 Markdown：滑动时直接命中缓存，不在 UI 线程现解析
+    val accent = p.accent
+    LaunchedEffect(messages, accent) {
+        val recent = messages.takeLast(40).filter { it.role == "assistant" && it.content.isNotBlank() }.map { it.content }
+        if (recent.isNotEmpty()) withContext(Dispatchers.Default) { warmMarkdown(recent, accent) }
+    }
+    // 长时间在后台后回到前台：系统可能已把内存换出、丢掉了编译好的代码，先在后台把解析流程跑一遍
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        var stoppedAt = 0L
+        val observer = LifecycleEventObserver { _, e ->
+            when (e) {
+                Lifecycle.Event.ON_STOP -> stoppedAt = SystemClock.elapsedRealtime()
+                Lifecycle.Event.ON_START -> if (stoppedAt != 0L && SystemClock.elapsedRealtime() - stoppedAt > 5 * 60_000) {
+                    val recent = messages.takeLast(12).filter { it.role == "assistant" }.map { it.content }
+                    scope.launch(Dispatchers.Default) { warmMarkdown(recent, accent, fresh = true) }
+                }
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
 
     // 新消息出现时，如果本来就在底部附近，跟随到底部
     LaunchedEffect(messages.size, sid) {
@@ -177,7 +209,7 @@ fun ChatScreen(active: Boolean) {
                     }
                 }
             }
-            items(messages.asReversed(), key = { it.id }) { m ->
+            items(messages.asReversed(), key = { it.id }, contentType = { it.role }) { m ->
                 if (m.role == "user") {
                     UserMessage(m) { userMenu(m) }
                 } else {
@@ -204,16 +236,17 @@ fun ChatScreen(active: Boolean) {
             }
         }
         if (!atBottom) {
+            // 贴着圆屏底边：这时输入栏已滚出屏幕，底边是空的，不挡正文
             Box(
                 Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 58.dp)
-                    .size(30.dp)
+                    .padding(bottom = 6.dp)
+                    .size(26.dp)
                     .clip(CircleShape)
-                    .background(Color(0xCC2A2E35))
+                    .background(Color(0x992A2E35))
                     .clickable { scope.launch { listState.animateScrollToItem(0) } },
                 contentAlignment = Alignment.Center,
-            ) { Icon(WIcons.Down, "到底部", Modifier.size(18.dp), tint = p.accent) }
+            ) { Icon(WIcons.Down, "到底部", Modifier.size(16.dp), tint = p.accent) }
         }
     }
 }

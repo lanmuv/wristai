@@ -296,7 +296,12 @@ class ChatEngine(private val app: WristApp) {
                 (mode == SearchMode.CLIENT || (mode == SearchMode.AUTO && !nativeOk))
             var tools = ToolRegistry.enabled(s, useClient)
             val searchName = when {
-                useNative -> Caps.nativeSearchName(provider)
+                useNative -> Caps.nativeSearchName(provider) +
+                    if (provider.vendor == Vendor.DEEPSEEK && provider.protocol == com.wristai.data.settings.Protocol.ANTHROPIC) {
+                        "，能自己打开网页、读取用户消息里的链接"
+                    } else {
+                        ""
+                    }
                 useClient -> s.search.engine.label
                 else -> null
             }
@@ -405,6 +410,8 @@ class ChatEngine(private val app: WristApp) {
                 is LlmEvent.SearchStarted -> acc.onSearch(ev.query)
                 is LlmEvent.SearchQuery -> acc.onSearchQuery(ev.query)
                 is LlmEvent.Sources -> acc.addSources(ev.sources)
+                is LlmEvent.ServerStep -> acc.onServerStep(ev.id, ev.kind, ev.title)
+                is LlmEvent.ServerStepDone -> acc.onServerStepDone(ev.id, ev.detail, ev.isError, ev.text)
                 is LlmEvent.ToolCall -> calls += ev
                 is LlmEvent.Usage -> {
                     usageIn = maxOf(usageIn, ev.input)
@@ -656,6 +663,23 @@ class ChatEngine(private val app: WristApp) {
                     text = shown.take(8).joinToString("\n") { "· " + it.title.take(40) },
                 )
             }
+            publish(force = true)
+        }
+
+        /** 服务端联网调用的 id → 在 steps 里的位置 */
+        private val serverSteps = HashMap<String, Int>()
+
+        fun onServerStep(id: String, kind: String, title: String) {
+            endThinking()
+            steps += Step(kind, "server", title, "进行中…")
+            serverSteps[id] = steps.lastIndex
+            phase = "$title…"
+            publish(force = true)
+        }
+
+        fun onServerStepDone(id: String, detail: String, isError: Boolean, text: String) {
+            val i = serverSteps[id] ?: return
+            steps[i] = steps[i].copy(detail = detail, isError = isError, text = text)
             publish(force = true)
         }
 

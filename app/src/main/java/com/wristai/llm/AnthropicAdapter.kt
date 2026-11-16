@@ -6,6 +6,9 @@ import com.wristai.data.settings.Vendor
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -17,7 +20,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
  * Anthropic Messages 接口（Claude，以及 DeepSeek 的 Anthropic 兼容端点）。
- * DeepSeek 的服务器联网搜索走这里：tools 里带 web_search_20250305 即可，由服务端执行。
+ * 服务端联网：
+ * - DeepSeek：deepseek_web_search（思考模式下是多步深度搜索，会自己打开网页）+ deepseek_read_url（读用户消息里的链接）。
+ *   这两个和客户端工具同时用时必须开思考；关思考又带客户端工具时退回旧的 web_search_20250305。
+ * - Claude：web_search_20250305。
  */
 object AnthropicAdapter : ProtocolAdapter {
 
@@ -69,10 +75,23 @@ object AnthropicAdapter : ProtocolAdapter {
                         put("input_schema", t.parameters)
                     }
                 }
-                if (req.nativeSearch && Caps.nativeSearch(p)) addJsonObject {
-                    put("type", "web_search_20250305")
-                    put("name", "web_search")
-                    put("max_uses", 10)
+                if (req.nativeSearch && Caps.nativeSearch(p)) {
+                    if (useDeepSeekWebTools(req)) {
+                        addJsonObject {
+                            put("type", "deepseek_web_search")
+                            put("name", "deepseek_web_search")
+                        }
+                        addJsonObject {
+                            put("type", "deepseek_read_url")
+                            put("name", "deepseek_read_url")
+                        }
+                    } else {
+                        addJsonObject {
+                            put("type", "web_search_20250305")
+                            put("name", "web_search")
+                            put("max_uses", 10)
+                        }
+                    }
                 }
             }
             if (tools.isNotEmpty()) put("tools", tools)
@@ -108,6 +127,10 @@ object AnthropicAdapter : ProtocolAdapter {
             .build()
     }
 
+    /** DeepSeek 新联网工具：不能在「关思考 + 客户端工具」时使用（接口会报 400），其余情况都用 */
+    fun useDeepSeekWebTools(req: LlmRequest): Boolean =
+        req.provider.vendor == Vendor.DEEPSEEK && !(req.effort == Effort.OFF && req.tools.isNotEmpty())
+
     /** base 可以写到 /anthropic、/v1 或完整的 /v1/messages，都能拼对 */
     private fun messagesUrl(base: String): String {
         val b = base.trimEnd('/')
@@ -125,7 +148,29 @@ object AnthropicAdapter : ProtocolAdapter {
         val start: JsonObject,
         val acc: StringBuilder = StringBuilder(),
         var signature: String = "",
+        /** DeepSeek 新联网工具的调用块：内容在开头一次给全，回传时原样带上 */
+        var complete: Boolean = false,
     )
+
+    /** 把一次服务端联网调用转成时间线上的一步 */
+    private fun serverStep(id: String, action: String, input: JsonObject, kind: String): LlmEvent.ServerStep {
+        fun host(u: String?) = u?.toHttpUrlOrNull()?.host?.removePrefix("www.") ?: u.orEmpty().take(30)
+        return when (action) {
+            "search" -> {
+                val queries = (input["queries"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+                val title = when {
+                    kind.contains("image") -> "以图搜索"
+                    queries.isEmpty() -> "联网搜索"
+                    else -> "搜索：" + queries.joinToString("、").take(40)
+                }
+                LlmEvent.ServerStep(id, "search", title)
+            }
+            "open_page" -> LlmEvent.ServerStep(id, "web", "打开 " + host(input.str("url")))
+            "find_in_page" -> LlmEvent.ServerStep(id, "web", "页内查找「${input.str("pattern").orEmpty().take(16)}」")
+            "read_link" -> LlmEvent.ServerStep(id, "web", "读取链接 " + host(input.str("url")))
+            else -> LlmEvent.ServerStep(id, "web", action)
+        }
+    }
 
     private class Parser(private val vendor: Vendor) : StreamParser {
         private val blocks = sortedMapOf<Int, Block>()
@@ -147,12 +192,49 @@ object AnthropicAdapter : ProtocolAdapter {
                     val b = Block(type, cb)
                     blocks[idx] = b
                     when (type) {
-                        "server_tool_use" -> out += LlmEvent.SearchStarted()
+                        "server_tool_use" -> {
+                            // DeepSeek 新工具：调用内容在 content_block_start 里一次给全（带 action / kind）
+                            val input = cb.obj("input")
+                            val action = input?.str("action")
+                            if (action != null) {
+                                b.complete = true
+                                out += serverStep(cb.str("id").orEmpty(), action, input, cb.str("kind").orEmpty())
+                            } else {
+                                out += LlmEvent.SearchStarted()
+                            }
+                        }
                         "web_search_tool_result" -> {
-                            val src = (cb["content"] as? JsonArray)?.objects()?.mapNotNull { r ->
+                            val items = when (val c = cb["content"]) {
+                                is JsonArray -> c.objects()
+                                is JsonObject -> listOf(c)
+                                else -> emptyList()
+                            }
+                            val src = items.filter { it.str("type") != "web_search_tool_result_error" }.mapNotNull { r ->
                                 r.str("url")?.takeIf { it.isNotBlank() }?.let { Source(r.str("title") ?: it, it) }
-                            }.orEmpty()
+                            }
                             if (src.isNotEmpty()) out += LlmEvent.Sources(src)
+                            if (cb.str("kind") != null) {
+                                val error = items.firstOrNull { it.str("type") == "web_search_tool_result_error" }?.str("error_code")
+                                out += LlmEvent.ServerStepDone(
+                                    cb.str("tool_use_id").orEmpty(),
+                                    detail = if (error != null) "失败：$error" else "${src.size} 条",
+                                    isError = error != null,
+                                    text = src.take(8).joinToString("\n") { "· " + it.title.take(40) },
+                                )
+                            }
+                        }
+                        "web_fetch_tool_result" -> {
+                            val c = cb.obj("content")
+                            val ok = c?.str("type") == "web_fetch_result"
+                            val url = c?.str("url")
+                            val title = c?.obj("content")?.str("title")?.takeIf { it.isNotBlank() }
+                            if (ok && !url.isNullOrBlank()) out += LlmEvent.Sources(listOf(Source(title ?: url, url)))
+                            out += LlmEvent.ServerStepDone(
+                                cb.str("tool_use_id").orEmpty(),
+                                detail = if (ok) "完成" else "失败：${c?.str("error_code") ?: "无法读取"}",
+                                isError = !ok,
+                                text = listOfNotNull(title, url).joinToString("\n"),
+                            )
                         }
                         "text" -> cb.str("text")?.takeIf { it.isNotEmpty() }?.let { b.acc.append(it); out += LlmEvent.Text(it) }
                     }
@@ -175,7 +257,7 @@ object AnthropicAdapter : ProtocolAdapter {
                     val b = blocks.remove(idx) ?: return out
                     done[idx] = b
                     when (b.type) {
-                        "server_tool_use" -> {
+                        "server_tool_use" -> if (!b.complete) {
                             val q = parseArgs(b.acc.toString()).str("query")
                             if (!q.isNullOrBlank()) out += LlmEvent.SearchQuery(q)
                         }
@@ -225,14 +307,19 @@ object AnthropicAdapter : ProtocolAdapter {
                         put("name", b.start.str("name").orEmpty())
                         put("input", parseArgs(b.acc.toString()) as JsonElement)
                     }
-                    // Claude 要求服务端工具块也一并回传；DeepSeek 实测不需要，省流量
-                    "server_tool_use" -> if (vendor == Vendor.ANTHROPIC) addJsonObject {
-                        put("type", "server_tool_use")
-                        put("id", b.start.str("id").orEmpty())
-                        put("name", b.start.str("name").orEmpty())
-                        put("input", parseArgs(b.acc.toString()) as JsonElement)
+                    // Claude 要求服务端工具块也一并回传；DeepSeek 新联网工具要求原样回传（含 kind / signature），
+                    // DeepSeek 旧 web_search 实测不需要，省流量
+                    "server_tool_use" -> when {
+                        b.complete -> add(b.start)
+                        vendor == Vendor.ANTHROPIC -> addJsonObject {
+                            put("type", "server_tool_use")
+                            put("id", b.start.str("id").orEmpty())
+                            put("name", b.start.str("name").orEmpty())
+                            put("input", parseArgs(b.acc.toString()) as JsonElement)
+                        }
                     }
-                    "web_search_tool_result" -> if (vendor == Vendor.ANTHROPIC) add(b.start)
+                    "web_search_tool_result", "web_fetch_tool_result" ->
+                        if (vendor == Vendor.ANTHROPIC || b.start.str("kind") != null) add(b.start)
                 }
             }
         }

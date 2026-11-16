@@ -535,6 +535,29 @@ object MdInline {
 }
 
 private val CodeBg = Color(0xFF2A2E35)
+
+/**
+ * 预热：在后台线程把消息解析好、行内样式渲染好放进缓存。长时间没打开后第一次滑动时，
+ * 列表就不用在 UI 线程上现解析（[fresh] 为 true 时不走缓存重新跑一遍，顺便让解析代码重新编译 / 换入内存）。
+ */
+fun warmMarkdown(texts: List<String>, accent: Color, fresh: Boolean = false) {
+    fun inlines(blocks: List<MdBlock>): List<String> = blocks.flatMap { b ->
+        when (b) {
+            is MdBlock.Heading -> listOf(b.text)
+            is MdBlock.Paragraph -> listOf(b.text)
+            is MdBlock.Item -> listOf(b.text)
+            is MdBlock.Table -> b.rows.flatten()
+            is MdBlock.Quote -> inlines(b.blocks)
+            else -> emptyList()
+        }
+    }
+    texts.forEach { text ->
+        val blocks = if (fresh) MdParser.parse(text) else MdParser.parseCached(text)
+        inlines(blocks).forEach { t ->
+            if (fresh) MdInline.render(t, accent, CodeBg) else MdInline.renderCached(t, accent, CodeBg)
+        }
+    }
+}
 private val MathBg = Color(0xFF1A1D21)
 
 /**

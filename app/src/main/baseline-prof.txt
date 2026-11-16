@@ -1,0 +1,5 @@
+# 本应用自己的代码全部预编译（Compose 等库自带基线配置，AGP 会合并进 APK）。
+# 侧载安装时由 ProfileInstaller 写入配置，系统空闲时按它 AOT 编译：
+# 长时间没打开后回来，滑动列表不必再从解释执行 / JIT 开始热身。
+HSPLcom/wristai/**->**(**)**
+Lcom/wristai/**;

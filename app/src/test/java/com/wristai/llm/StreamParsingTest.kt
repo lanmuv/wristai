@@ -111,9 +111,85 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}""",
         assertEquals("k", recorded.getHeader("x-api-key"))
         val body = parseObj(recorded.body.readUtf8())!!
         val tools = body.arr("tools")!!.objects()
-        assertTrue(tools.any { it.str("type") == "web_search_20250305" })
+        // 开思考：用 DeepSeek 新联网工具
+        assertTrue(tools.any { it.str("type") == "deepseek_web_search" })
+        assertTrue(tools.any { it.str("type") == "deepseek_read_url" })
+        assertTrue(tools.none { it.str("type") == "web_search_20250305" })
         assertEquals("enabled", body.obj("thinking")!!.str("type"))
         assertEquals("low", body.obj("output_config")!!.str("effort"))
+    }
+
+    /** DeepSeek 深度搜索（按 2026-11 实测流的结构）：调用块一次给全，结果块带 kind，回传时原样带上 */
+    @Test
+    fun anthropicDeepSeekWebToolsDeepSearch() {
+        server.enqueue(
+            sse(
+                """data: {"type":"message_start","message":{"usage":{"input_tokens":900}}}""",
+                """data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}""",
+                """data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"先搜"}}""",
+                """data: {"type":"content_block_stop","index":0}""",
+                """data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"s1","name":"deepseek_web_search","input":{"action":"search","queries":["杭州 天气","杭州 天气预报"]},"caller":{"type":"direct"},"kind":"deep_search"}}""",
+                """data: {"type":"content_block_stop","index":1}""",
+                """data: {"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"s1","content":[{"type":"web_search_result","title":"杭州天气预报","url":"https://t.com/hz","encrypted_content":"x","snippet":"晴"}],"kind":"deep_search"}}""",
+                """data: {"type":"content_block_stop","index":2}""",
+                """data: {"type":"content_block_start","index":3,"content_block":{"type":"server_tool_use","id":"s2","name":"deepseek_web_search","input":{"action":"open_page","url":"https://www.sina.cn/a"},"caller":{"type":"direct"},"kind":"deep_search"}}""",
+                """data: {"type":"content_block_stop","index":3}""",
+                """data: {"type":"content_block_start","index":4,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"s2","content":{"type":"web_fetch_result","url":"https://www.sina.cn/a","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":""},"title":"今日杭州"},"published_at":null},"kind":"deep_search"}}""",
+                """data: {"type":"content_block_stop","index":4}""",
+                """data: {"type":"content_block_start","index":5,"content_block":{"type":"server_tool_use","id":"s3","name":"deepseek_web_search","input":{"action":"open_page","url":"https://bad.com/x"},"caller":{"type":"direct"},"kind":"deep_search"}}""",
+                """data: {"type":"content_block_stop","index":5}""",
+                """data: {"type":"content_block_start","index":6,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"s3","content":{"type":"web_fetch_tool_result_error","error_code":"unavailable"},"kind":"deep_search"}}""",
+                """data: {"type":"content_block_stop","index":6}""",
+                """data: {"type":"content_block_start","index":7,"content_block":{"type":"text","text":""}}""",
+                """data: {"type":"content_block_delta","index":7,"delta":{"type":"text_delta","text":"晴"}}""",
+                """data: {"type":"content_block_stop","index":7}""",
+                """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":6272,"cache_read_input_tokens":3840,"output_tokens":522}}""",
+                """data: {"type":"message_stop"}""",
+            ),
+        )
+        val p = provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC, "/anthropic")
+        val events = run(LlmRequest(p, "deepseek-flash", "sys", listOf(HistMsg("user", "天气")), nativeSearch = true, effort = Effort.LOW))
+
+        val steps = events.filterIsInstance<LlmEvent.ServerStep>()
+        assertEquals(listOf("搜索：杭州 天气、杭州 天气预报", "打开 sina.cn", "打开 bad.com"), steps.map { it.title })
+        assertEquals(listOf("search", "web", "web"), steps.map { it.kind })
+        val done = events.filterIsInstance<LlmEvent.ServerStepDone>().associateBy { it.id }
+        assertEquals("1 条", done.getValue("s1").detail)
+        assertEquals("完成", done.getValue("s2").detail)
+        assertTrue(done.getValue("s3").isError)
+        // 旧事件不再出现
+        assertTrue(events.none { it is LlmEvent.SearchStarted || it is LlmEvent.SearchQuery })
+        val urls = events.filterIsInstance<LlmEvent.Sources>().flatMap { it.sources }.map { it.url }
+        assertEquals(listOf("https://t.com/hz", "https://www.sina.cn/a"), urls)
+        assertEquals(LlmEvent.Usage(10112, 522), events.filterIsInstance<LlmEvent.Usage>().single())
+
+        // 回传：DeepSeek 新联网块原样带上
+        val raw = (events.last() as LlmEvent.Completed).raw as JsonArray
+        val types = raw.map { (it as JsonObject).str("type") }
+        assertEquals(
+            listOf(
+                "thinking", "server_tool_use", "web_search_tool_result", "server_tool_use", "web_fetch_tool_result",
+                "server_tool_use", "web_fetch_tool_result", "text",
+            ),
+            types,
+        )
+        assertEquals("deep_search", (raw[1] as JsonObject).str("kind"))
+    }
+
+    /** 关思考又带客户端工具：DeepSeek 不允许新联网工具，退回 web_search_20250305 */
+    @Test
+    fun anthropicDeepSeekFallsBackToLegacySearchWhenThinkingOffWithClientTools() {
+        server.enqueue(sse("""data: {"type":"message_stop"}"""))
+        server.enqueue(sse("""data: {"type":"message_stop"}"""))
+        val p = provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC, "/anthropic")
+        val tool = ToolSpec("get_time", "时间", kotlinx.serialization.json.buildJsonObject { })
+        run(LlmRequest(p, "deepseek-flash", "", listOf(HistMsg("user", "q")), tools = listOf(tool), nativeSearch = true, effort = Effort.OFF))
+        val legacy = parseObj(server.takeRequest().body.readUtf8())!!.arr("tools")!!.objects().mapNotNull { it.str("type") }
+        assertEquals(listOf("web_search_20250305"), legacy)
+        // 关思考但没有客户端工具：可以用新工具
+        run(LlmRequest(p, "deepseek-flash", "", listOf(HistMsg("user", "q")), nativeSearch = true, effort = Effort.OFF))
+        val fresh = parseObj(server.takeRequest().body.readUtf8())!!.arr("tools")!!.objects().mapNotNull { it.str("type") }
+        assertEquals(listOf("deepseek_web_search", "deepseek_read_url"), fresh)
     }
 
     @Test

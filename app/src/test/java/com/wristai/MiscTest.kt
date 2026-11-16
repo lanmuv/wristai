@@ -5,7 +5,10 @@ import androidx.compose.ui.text.style.TextAlign
 import com.wristai.agent.Step
 import com.wristai.data.settings.AppSettings
 import com.wristai.data.settings.Effort
+import com.wristai.data.settings.Presets
 import com.wristai.data.settings.SearchSettings
+import com.wristai.data.settings.VoiceSettings
+import com.wristai.voice.DeepSeekVoice
 import com.wristai.data.settings.SearchEngine
 import com.wristai.data.settings.Vendor
 import com.wristai.llm.OpenAiChatAdapter
@@ -154,6 +157,24 @@ class MiscTest {
         assertEquals(SearchEngine.DEEPSEEK, old.search.engine)
         val kept = AppSettings(search = SearchSettings(engine = SearchEngine.BOCHA, keys = mapOf("BOCHA" to "k")), v = 2).migrated()
         assertEquals(SearchEngine.BOCHA, kept.search.engine)
+    }
+
+    @Test
+    fun voiceMigrationPrefersDeepSeekWhenUnconfigured() {
+        val ds = Presets.providerTemplates().first { it.id == "deepseek" }.copy(apiKey = "k")
+        // 默认的硅基流动没填 Key、朗读是系统默认 → 都换成 DeepSeek
+        val fresh = AppSettings(providers = listOf(ds), voice = VoiceSettings(stt = "siliconflow", tts = "system"), v = 3).migrated()
+        assertEquals("deepseek", fresh.voice.stt)
+        assertEquals("deepseek", fresh.voice.tts)
+        // 已经配好的平台保持不动
+        val configured = AppSettings(
+            providers = listOf(ds),
+            voice = VoiceSettings(stt = "xfyun", tts = "minimax", creds = mapOf("xfyun" to mapOf("apiKey" to "a"))),
+            v = 3,
+        ).migrated()
+        assertEquals("xfyun", configured.voice.stt)
+        assertEquals("minimax", configured.voice.tts)
+        assertEquals("你好世界", DeepSeekVoice.clip("你好世界"))
     }
 
     @Test

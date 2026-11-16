@@ -2,6 +2,7 @@ package com.wristai.voice
 
 import android.util.Base64
 import com.wristai.llm.Http
+import com.wristai.llm.awaitUse
 import com.wristai.llm.LlmException
 import com.wristai.llm.int
 import com.wristai.llm.obj
@@ -38,6 +39,7 @@ object TtsEngines {
     fun create(platform: String, creds: Map<String, Map<String, String>>, speed: Float): TtsEngine? {
         fun v(k: String) = VoicePlatforms.value(creds, platform, k)
         return when (platform) {
+            "deepseek" -> TtsEngine { deepseek(DeepSeekVoice.key(v("apiKey")), v("voice"), it) }
             "openai" -> TtsEngine { openAi(v("baseUrl"), v("apiKey"), v("ttsModel"), v("voice"), speed, it) }
             "siliconflow" -> TtsEngine {
                 val model = v("ttsModel")
@@ -59,8 +61,28 @@ object TtsEngines {
         if (values.any { it.isBlank() }) throw LlmException("朗读服务的密钥没有填写完整（设置 → 语音）")
     }
 
-    private suspend fun <T> call(req: Request, block: (Response) -> T): T = withContext(Dispatchers.IO) {
-        Http.client.newCall(req).execute().use(block)
+    /** 可取消：点停止朗读时立刻中断合成请求 */
+    private suspend fun <T> call(req: Request, block: (Response) -> T): T = Http.client.newCall(req).awaitUse(block)
+
+    /** DeepSeek TTS：要 24kHz 16-bit 单声道 PCM，直接用 AudioTrack 播放，不用再解码；Markdown 由服务端过滤 */
+    private suspend fun deepseek(key: String, voice: String, text: String): AudioClip {
+        require(key)
+        val body = buildJsonObject {
+            put("text", DeepSeekVoice.clip(text))
+            put("voice_id", voice.ifBlank { "stella" })
+            put("format", "pcm")
+        }
+        return call(
+            Request.Builder().url(DeepSeekVoice.TTS_URL)
+                .header("Authorization", "Bearer $key")
+                .post(body.toString().toRequestBody(Http.JSON_MEDIA)).build(),
+        ) { r ->
+            if (!r.isSuccessful) throw Http.errorOf(r)
+            val pcm = r.body!!.bytes()
+            // 合成中途失败时响应会被截断，按文档视为失败；空音频也算失败
+            if (pcm.size < 2) throw LlmException("DeepSeek 朗读没有返回音频")
+            AudioClip(pcm, AudioClip.Format.PCM, sampleRate = 24_000)
+        }
     }
 
     private suspend fun openAi(base: String, key: String, model: String, voice: String, speed: Float, text: String): AudioClip {

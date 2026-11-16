@@ -4,6 +4,7 @@ import android.util.Base64
 import com.wristai.llm.Http
 import com.wristai.llm.LlmException
 import com.wristai.llm.arr
+import com.wristai.llm.awaitUse
 import com.wristai.llm.int
 import com.wristai.llm.obj
 import com.wristai.llm.objects
@@ -49,6 +50,7 @@ object SttEngines {
     fun batch(platform: String, creds: Map<String, Map<String, String>>): BatchStt? {
         fun v(k: String) = VoicePlatforms.value(creds, platform, k)
         return when (platform) {
+            "deepseek" -> BatchStt { deepseek(DeepSeekVoice.key(v("apiKey")), it) }
             "siliconflow" -> BatchStt { openAiTranscribe("https://api.siliconflow.cn/v1", v("apiKey"), v("sttModel"), it) }
             "openai" -> BatchStt { openAiTranscribe(v("baseUrl"), v("apiKey"), v("sttModel"), it) }
             "zhipu" -> BatchStt { openAiTranscribe("https://open.bigmodel.cn/api/paas/v4", v("apiKey"), v("sttModel"), it) }
@@ -72,11 +74,26 @@ object SttEngines {
         if (values.any { it.isBlank() }) throw LlmException("语音识别的密钥没有填写完整（设置 → 语音）")
     }
 
-    private suspend fun exec(req: Request): String = withContext(Dispatchers.IO) {
-        Http.client.newCall(req).execute().use { resp: Response ->
+    /** 可取消：录完点取消 / 离开页面时立刻中断上传和识别 */
+    private suspend fun exec(req: Request): String =
+        Http.client.newCall(req).awaitUse { resp: Response ->
             if (!resp.isSuccessful) throw Http.errorOf(resp)
             resp.body?.string().orEmpty()
         }
+
+    /** DeepSeek ASR：整段上传 16-bit WAV，最长 120 秒（超出部分截掉） */
+    private suspend fun deepseek(key: String, pcm: ByteArray): String {
+        require(key)
+        val maxBytes = Recorder.RATE * 2 * 119
+        val clip = if (pcm.size > maxBytes) pcm.copyOf(maxBytes) else pcm
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("file", "speech.wav", Recorder.wav(clip).toRequestBody("audio/wav".toMediaType()))
+            .build()
+        val text = exec(
+            Request.Builder().url(DeepSeekVoice.ASR_URL)
+                .header("Authorization", "Bearer $key").post(body).build(),
+        )
+        return parseObj(text)?.str("text")?.trim().orEmpty()
     }
 
     private suspend fun openAiTranscribe(base: String, key: String, model: String, pcm: ByteArray): String {
