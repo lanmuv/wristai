@@ -143,7 +143,8 @@ object OpenAiChatAdapter : ProtocolAdapter {
             o.arr("web_search")?.objects()?.let { list ->
                 val src = list.mapNotNull { s ->
                     val url = s.str("link") ?: s.str("url") ?: return@mapNotNull null
-                    Source(s.str("title") ?: url, url)
+                    val meta = listOfNotNull(s.str("publish_date"), s.str("media")).filter { it.isNotBlank() }.joinToString(" · ")
+                    Source(s.str("title") ?: url, url, snippet = listOf(meta, s.str("content").orEmpty().trim()).filter { it.isNotBlank() }.joinToString("\n"))
                 }
                 if (src.isNotEmpty()) {
                     if (!searchAnnounced) { out += LlmEvent.SearchStarted(); searchAnnounced = true }
@@ -188,7 +189,7 @@ object OpenAiChatAdapter : ProtocolAdapter {
             delta.arr("annotations")?.objects()?.mapNotNull { a ->
                 val c = a.obj("url_citation") ?: return@mapNotNull null
                 val url = c.str("url") ?: return@mapNotNull null
-                Source(c.str("title") ?: url, url)
+                Source(c.str("title") ?: url, url, snippet = c.str("content").orEmpty().trim())
             }?.takeIf { it.isNotEmpty() }?.let { out += LlmEvent.Sources(it) }
             return out
         }

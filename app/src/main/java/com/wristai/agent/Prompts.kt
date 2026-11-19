@@ -44,6 +44,8 @@ object Prompts {
         memories: List<MemoryEntity>,
         tools: List<AgentTool>,
         searchName: String?,
+        /** 历史回答里附带了工具记录 */
+        toolLog: Boolean = false,
     ): String = buildString {
         append(s.persona.prompt.trim()).append("\n\n")
         append(Presets.WATCH_RULES).append("\n\n")
@@ -53,6 +55,12 @@ object Prompts {
         }
         if (tools.isNotEmpty()) {
             append("可用工具：").append(tools.joinToString("、") { it.label }).append("。需要时直接调用，不要先征求同意。\n")
+        }
+        if (toolLog) {
+            append("历史回答开头的 <tool_log> 是系统附加的、你当时真实调用工具（含联网搜索）的记录和结果：" +
+                "那些搜索和网页你确实查过，之前回答里的数据就来自这些结果，不要说自己没搜索过、也不要把它们说成编造的。" +
+                "联网搜索只保留了摘要片段和你引用过的原文，网页全文没有保留；追问需要更多细节时再调用工具查，" +
+                "确实没有依据的内容才说明无法核实。你自己的回答里不要输出 <tool_log>。\n")
         }
         if (s.agent.memory && memories.isNotEmpty()) {
             append("\n【关于用户的长期记忆】（编号：内容）\n")

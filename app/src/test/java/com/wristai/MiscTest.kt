@@ -109,7 +109,7 @@ class MiscTest {
         assertEquals("想一想", items[0].text)
         assertEquals("再想", items[2].text)
         assertEquals("读取 a.com · 完成 · 1.5s", items[1].title)
-        assertEquals("思考 2 段 · 2 秒 · 1 次工具", Process.summary(items))
+        assertEquals("思考 2 段 · 1 次工具 · 共 4 秒", Process.summary(items, 0))
         // 关闭「显示思考过程」只剩工具
         assertEquals(listOf("tool"), Process.items(steps, "想一想再想", 0, false, false, showReasoning = false).map { it.kind })
         // 老消息：没有思考步骤，整段 reasoning 放最前

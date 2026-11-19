@@ -142,6 +142,7 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}""",
                 """data: {"type":"content_block_stop","index":6}""",
                 """data: {"type":"content_block_start","index":7,"content_block":{"type":"text","text":""}}""",
                 """data: {"type":"content_block_delta","index":7,"delta":{"type":"text_delta","text":"晴"}}""",
+                """data: {"type":"content_block_delta","index":7,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://t.com/hz","title":"杭州天气预报","encrypted_index":"","cited_text":"今天杭州晴，最高 18 度"}}}""",
                 """data: {"type":"content_block_stop","index":7}""",
                 """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":6272,"cache_read_input_tokens":3840,"output_tokens":522}}""",
                 """data: {"type":"message_stop"}""",
@@ -159,8 +160,13 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}""",
         assertTrue(done.getValue("s3").isError)
         // 旧事件不再出现
         assertTrue(events.none { it is LlmEvent.SearchStarted || it is LlmEvent.SearchQuery })
-        val urls = events.filterIsInstance<LlmEvent.Sources>().flatMap { it.sources }.map { it.url }
-        assertEquals(listOf("https://t.com/hz", "https://www.sina.cn/a"), urls)
+        val srcs = events.filterIsInstance<LlmEvent.Sources>().flatMap { it.sources }
+        assertEquals(listOf("https://t.com/hz", "https://www.sina.cn/a", "https://t.com/hz"), srcs.map { it.url })
+        // 明文摘要和引用片段要留下来，后续对话回传给模型
+        assertEquals("晴", srcs[0].snippet)
+        assertEquals("今天杭州晴，最高 18 度", srcs[2].cited)
+        assertEquals("[1] 杭州天气预报\nhttps://t.com/hz\n晴", done.getValue("s1").result)
+        assertEquals("今日杭州\nhttps://www.sina.cn/a", done.getValue("s2").result)
         assertEquals(LlmEvent.Usage(10112, 522), events.filterIsInstance<LlmEvent.Usage>().single())
 
         // 回传：DeepSeek 新联网块原样带上

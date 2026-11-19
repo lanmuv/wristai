@@ -1,6 +1,7 @@
 package com.wristai.data.db
 
 import androidx.compose.runtime.Immutable
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -61,6 +62,8 @@ data class MessageEntity(
     val inputTokens: Int = 0,
     val outputTokens: Int = 0,
     val createdAt: Long = System.currentTimeMillis(),
+    /** 整条回答的总耗时（毫秒，含思考、工具和输出）；0 表示旧版本没记录 */
+    @ColumnInfo(defaultValue = "0") val durationMs: Long = 0,
 )
 
 @Immutable

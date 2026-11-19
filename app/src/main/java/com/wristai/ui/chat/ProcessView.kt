@@ -69,7 +69,15 @@ object Process {
                 offset += st.len
                 val text = reasoning.substring(start, end)
                 val active = streaming && thinkingNow && i == steps.lastIndex
-                if (showReasoning && (text.isNotBlank() || active)) out += think(text, st.ms, active)
+                val prev = out.lastOrNull()
+                if (!showReasoning || (text.isBlank() && !active)) {
+                    // 不显示
+                } else if (prev != null && prev.kind == "think") {
+                    // 中间没有工具的相邻思考段（旧版本定期落库时会把一段思考切开）合并成一段；各段在 reasoning 里本就连续
+                    out[out.lastIndex] = think(prev.text + text, prev.ms + st.ms, active)
+                } else {
+                    out += think(text, st.ms, active)
+                }
             } else {
                 val running = streaming && st.detail == "进行中…"
                 val detail = st.detail.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
@@ -83,26 +91,36 @@ object Process {
     private fun think(text: String, ms: Long, active: Boolean) = ProcItem(
         kind = "think",
         title = if (active) "思考中 ${ms / 1000}s" else "已思考 ${(ms / 1000).coerceAtLeast(1)} 秒",
-        text = text.trim(),
+        text = text,
         ms = ms,
         isError = false,
         active = active,
     )
 
-    /** 折叠后的一行摘要，例如「已思考 8 秒 · 3 次工具」 */
-    fun summary(items: List<ProcItem>): String {
+    /**
+     * 折叠后的一行摘要，例如「思考 3 段 · 2 次工具 · 共 25 秒」。
+     * totalMs 是整条回答的耗时（含工具和输出）；旧消息没有记录时用各项耗时之和代替。
+     */
+    fun summary(items: List<ProcItem>, totalMs: Long): String {
         val thinks = items.filter { it.kind == "think" }
         val tools = items.filter { it.kind != "think" }
         val parts = mutableListOf<String>()
-        if (thinks.isNotEmpty()) {
-            val sec = (thinks.sumOf { it.ms } / 1000).coerceAtLeast(1)
-            parts += if (thinks.size > 1) "思考 ${thinks.size} 段 · $sec 秒" else "已思考 $sec 秒"
+        when {
+            thinks.size > 1 -> parts += "思考 ${thinks.size} 段"
+            thinks.size == 1 -> parts += "已思考"
         }
         if (tools.isNotEmpty()) {
             val failed = tools.count { it.isError }
             parts += "${tools.size} 次工具" + if (failed > 0) "（$failed 次失败）" else ""
         }
+        val ms = if (totalMs > 0) totalMs else items.sumOf { it.ms }
+        parts += "共 " + duration(ms)
         return parts.joinToString(" · ")
+    }
+
+    private fun duration(ms: Long): String {
+        val sec = (ms / 1000).coerceAtLeast(1)
+        return if (sec < 60) "$sec 秒" else "${sec / 60} 分 ${sec % 60} 秒"
     }
 }
 
@@ -111,7 +129,7 @@ object Process {
  * 完成后整体折叠成一行摘要，点开后每一项还能单独展开看详情。
  */
 @Composable
-fun ProcessView(msgId: Long, items: List<ProcItem>, streaming: Boolean) {
+fun ProcessView(msgId: Long, items: List<ProcItem>, streaming: Boolean, totalMs: Long) {
     if (items.isEmpty()) return
     var open by rememberSaveable(msgId) { mutableStateOf(false) }
     val p = LocalPalette.current
@@ -134,7 +152,7 @@ fun ProcessView(msgId: Long, items: List<ProcItem>, streaming: Boolean) {
                 Icon(WIcons.Brain, null, Modifier.size(14.dp), tint = p.accent)
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    Process.summary(items),
+                    Process.summary(items, totalMs),
                     fontSize = 11.sp,
                     color = WColors.textDim,
                     maxLines = 1,
@@ -188,7 +206,8 @@ private fun ProcRow(msgId: Long, index: Int, item: ProcItem) {
         when {
             open -> {
                 // 还在思考时只显示末尾一段：几万字的思考每 0.1 秒整段重排会很卡
-                val shown = if (item.active && item.text.length > 1500) "…" + item.text.takeLast(1500) else item.text
+                val t = item.text.trim()
+                val shown = if (item.active && t.length > 1500) "…" + t.takeLast(1500) else t
                 Text(
                     shown,
                     fontSize = 10.sp,

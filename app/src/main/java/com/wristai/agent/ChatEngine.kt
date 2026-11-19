@@ -305,7 +305,8 @@ class ChatEngine(private val app: WristApp) {
                 useClient -> s.search.engine.label
                 else -> null
             }
-            val system = Prompts.system(s, session.summary, db.memories().all(), tools, searchName)
+            val hasToolLog = history.any { it.role == "assistant" && it.text.startsWith(ToolLog.OPEN) }
+            val system = Prompts.system(s, session.summary, db.memories().all(), tools, searchName, hasToolLog)
             val ctx = ToolContext(app, s, db.memories()) { q, opts -> askUser(q, opts) }
 
             val turn = mutableListOf<TurnItem>()
@@ -363,14 +364,32 @@ class ChatEngine(private val app: WristApp) {
     }
 
     private suspend fun buildHistory(sid: Long, asstId: Long, session: SessionEntity, s: AppSettings): List<HistMsg> {
-        return db.messages().list(sid)
-            .asSequence()
+        val msgs = db.messages().list(sid)
             .filter { it.id != asstId && it.id > session.summarizedUpTo }
             .filter { it.content.isNotBlank() && (it.status == MsgStatus.DONE || it.status == MsgStatus.STOPPED) }
-            .map { HistMsg(it.role, it.content, it.reasoning) }
-            .toList()
             .takeLast(s.agent.historyLimit.coerceAtLeast(2))
             .dropWhile { it.role != "user" }
+        // 工具记录从最新的回答往前带，总量不超过预算（压缩阈值的一半）；超出预算的更早回答只列出调用了什么
+        var budget = (s.agent.compressAt / 2).coerceAtLeast(TOOL_LOG_MIN_BUDGET)
+        val logs = HashMap<Long, String>()
+        msgs.asReversed().forEach { m ->
+            if (m.role != "assistant") return@forEach
+            val full = toolLog(m, budget)
+            val log = if (budget >= TOOL_LOG_MIN_ITEM || full.isEmpty()) full else toolLog(m, 0)
+            budget -= log.length
+            logs[m.id] = log
+        }
+        return msgs.map { m -> HistMsg(m.role, logs[m.id].orEmpty() + m.content, m.reasoning) }
+    }
+
+    /** 某条回答的工具记录；limit <= 0 只列调用了什么 */
+    private fun toolLog(m: MessageEntity, limit: Int): String {
+        if (m.steps.isBlank() && m.sources.isBlank()) return ""
+        val steps = if (m.steps.isBlank()) emptyList() else
+            runCatching { Http.json.decodeFromString(ListSerializer(Step.serializer()), m.steps) }.getOrDefault(emptyList())
+        val sources = if (m.sources.isBlank()) emptyList() else
+            runCatching { Http.json.decodeFromString(ListSerializer(Source.serializer()), m.sources) }.getOrDefault(emptyList())
+        return ToolLog.build(steps, sources, limit)
     }
 
     private class RoundResult(val calls: List<LlmEvent.ToolCall>, val raw: kotlinx.serialization.json.JsonElement, val stop: String)
@@ -411,7 +430,7 @@ class ChatEngine(private val app: WristApp) {
                 is LlmEvent.SearchQuery -> acc.onSearchQuery(ev.query)
                 is LlmEvent.Sources -> acc.addSources(ev.sources)
                 is LlmEvent.ServerStep -> acc.onServerStep(ev.id, ev.kind, ev.title)
-                is LlmEvent.ServerStepDone -> acc.onServerStepDone(ev.id, ev.detail, ev.isError, ev.text)
+                is LlmEvent.ServerStepDone -> acc.onServerStepDone(ev.id, ev.detail, ev.isError, ev.text, ev.result)
                 is LlmEvent.ToolCall -> calls += ev
                 is LlmEvent.Usage -> {
                     usageIn = maxOf(usageIn, ev.input)
@@ -468,6 +487,7 @@ class ChatEngine(private val app: WristApp) {
                 isError = out.isError,
                 text = argsPreview(call.args) + out.content.take(600) + if (out.content.length > 600) "…" else "",
                 ms = SystemClock.elapsedRealtime() - started,
+                result = argsPreview(call.args) + out.content.take(TOOL_RESULT_KEEP),
             ),
         )
         if (out.sources.isNotEmpty() && kind == "search") acc.addSources(out.sources)
@@ -563,7 +583,9 @@ class ChatEngine(private val app: WristApp) {
         val msgs = db.messages().list(sid).filter {
             it.id > session.summarizedUpTo && it.content.isNotBlank() && it.status != MsgStatus.STREAMING
         }
-        val total = estimateTokens(session.summary) + msgs.sumOf { estimateTokens(it.content) }
+        // 工具记录也会随历史发出去，一起算进去
+        val total = estimateTokens(session.summary) +
+            msgs.sumOf { estimateTokens(it.content) + if (it.role == "assistant") estimateTokens(toolLog(it, Int.MAX_VALUE)) else 0 }
         if (!force && total < s.agent.compressAt) return false
         val keep = s.agent.keepRecent.coerceAtLeast(2)
         if (msgs.size <= keep) return false
@@ -572,7 +594,11 @@ class ChatEngine(private val app: WristApp) {
         _live.value = _live.value?.copy(phase = "压缩上下文…")
         val text = buildString {
             if (session.summary.isNotBlank()) append("【之前的摘要】\n").append(session.summary).append("\n\n")
-            old.forEach { append(if (it.role == "user") "用户：" else "助手：").append(it.content.take(20_000)).append("\n\n") }
+            old.forEach {
+                append(if (it.role == "user") "用户：" else "助手：")
+                if (it.role == "assistant") append(toolLog(it, 0))
+                append(it.content.take(20_000)).append("\n\n")
+            }
         }
         val summary = aux(p, model, Prompts.COMPRESS, text, 2000)
         if (summary.isBlank()) return false
@@ -599,6 +625,8 @@ class ChatEngine(private val app: WristApp) {
         var phase = ""
         private var lastPublish = 0L
         private var lastSave = SystemClock.elapsedRealtime()
+        /** 开始生成的时刻，用于记录整条回答的总耗时 */
+        private val startedAt = SystemClock.elapsedRealtime()
 
         fun mark(): Int = content.length + reasoning.length + steps.size
 
@@ -654,7 +682,19 @@ class ChatEngine(private val app: WristApp) {
         }
 
         fun addSources(list: List<Source>) {
-            list.forEach { if (it.url.isNotBlank()) sources.putIfAbsent(it.url, it) }
+            list.forEach { s ->
+                if (s.url.isBlank()) return@forEach
+                val old = sources[s.url]
+                sources[s.url] = if (old == null) s else old.copy(
+                    snippet = old.snippet.ifBlank { s.snippet },
+                    // 同一网页可能被引用多次，引用片段累积起来
+                    cited = when {
+                        s.cited.isBlank() || old.cited.contains(s.cited) -> old.cited
+                        old.cited.isBlank() -> s.cited
+                        else -> (old.cited + " …… " + s.cited).take(CITED_KEEP)
+                    },
+                )
+            }
             val i = steps.indexOfLast { it.kind == "search" && it.name == "native" && it.detail == "进行中…" }
             if (i >= 0) {
                 val shown = list.filter { it.url.isNotBlank() }
@@ -677,9 +717,9 @@ class ChatEngine(private val app: WristApp) {
             publish(force = true)
         }
 
-        fun onServerStepDone(id: String, detail: String, isError: Boolean, text: String) {
+        fun onServerStepDone(id: String, detail: String, isError: Boolean, text: String, result: String) {
             val i = serverSteps[id] ?: return
-            steps[i] = steps[i].copy(detail = detail, isError = isError, text = text)
+            steps[i] = steps[i].copy(detail = detail, isError = isError, text = text, result = result.take(TOOL_RESULT_KEEP))
             publish(force = true)
         }
 
@@ -719,20 +759,28 @@ class ChatEngine(private val app: WristApp) {
             // 定期落库只为进程被杀时不丢内容；每次写库都会让聊天页重新查询整个会话，所以别太频繁
             if (now - lastSave > 10_000) {
                 lastSave = now
-                val snapshot = toEntity(MsgStatus.STREAMING)
+                val snapshot = toEntity(MsgStatus.STREAMING, final = false)
                 scope.launch(Dispatchers.IO) { runCatching { db.messages().update(snapshot) } }
             }
         }
 
-        fun toEntity(status: Int, error: String = ""): MessageEntity {
-            endThinking()
+        /**
+         * final=false 是生成途中定期落库的快照：不能结束当前思考段，
+         * 否则后面的思考会被切成新的一段，界面上出现连续两个「已思考」、内容却是连着的。
+         */
+        fun toEntity(status: Int, error: String = "", final: Boolean = true): MessageEntity {
+            if (final) endThinking()
+            val now = SystemClock.elapsedRealtime()
+            val curThink = if (thinking) now - thinkStart else 0L
+            if (thinking) syncThink(curThink)
             return MessageEntity(
                 id = msgId,
                 sessionId = sid,
                 role = "assistant",
-                content = content.toString(),
+                // 模型偶尔会模仿历史里附加的工具记录格式，落库前去掉
+                content = content.toString().replace(TOOL_LOG_ECHO, ""),
                 reasoning = reasoning.toString(),
-                reasoningMs = thinkMs,
+                reasoningMs = thinkMs + curThink,
                 steps = if (steps.isEmpty()) "" else Http.json.encodeToString(ListSerializer(Step.serializer()), steps),
                 sources = if (sources.isEmpty()) "" else Http.json.encodeToString(ListSerializer(Source.serializer()), sources.values.toList()),
                 status = status,
@@ -740,6 +788,7 @@ class ChatEngine(private val app: WristApp) {
                 model = settings.current.model,
                 inputTokens = inTokens,
                 outputTokens = outTokens,
+                durationMs = now - startedAt,
             )
         }
     }
@@ -749,5 +798,14 @@ class ChatEngine(private val app: WristApp) {
 
         /** 自动提取的记忆只保留最新这么多条，避免系统提示词越积越长 */
         const val MAX_MEMORIES = 150
+
+        /** 工具结果在库里保留的长度（给后续对话回传用；读网页本身最多 3 万字，基本是全文） */
+        const val TOOL_RESULT_KEEP = 40_000
+        /** 同一网页被引用的原文片段最多保留多少字 */
+        const val CITED_KEEP = 3000
+        /** 历史工具记录的总预算下限（字），以及预算剩多少以下就只列调用不带结果 */
+        const val TOOL_LOG_MIN_BUDGET = 16_000
+        const val TOOL_LOG_MIN_ITEM = 1500
+        private val TOOL_LOG_ECHO = Regex("^\\s*<tool_log>[\\s\\S]*?</tool_log>\\s*")
     }
 }

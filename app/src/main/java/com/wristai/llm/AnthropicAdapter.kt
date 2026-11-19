@@ -172,6 +172,16 @@ object AnthropicAdapter : ProtocolAdapter {
         }
     }
 
+    /** 搜索结果的明文部分：日期 · 站点 + 摘要 */
+    private fun snippetOf(r: JsonObject): String {
+        val meta = listOfNotNull(
+            r.str("page_age")?.take(10)?.takeIf { it.isNotBlank() },
+            r.str("site_name")?.takeIf { it.isNotBlank() },
+        ).joinToString(" · ")
+        val snippet = r.str("snippet").orEmpty().trim()
+        return listOf(meta, snippet).filter { it.isNotBlank() }.joinToString("\n")
+    }
+
     private class Parser(private val vendor: Vendor) : StreamParser {
         private val blocks = sortedMapOf<Int, Block>()
         private val done = sortedMapOf<Int, Block>()
@@ -209,8 +219,10 @@ object AnthropicAdapter : ProtocolAdapter {
                                 is JsonObject -> listOf(c)
                                 else -> emptyList()
                             }
+                            // 结果正文是加密的（encrypted_content），之后的对话里服务端也会把这些块丢掉；
+                            // 能留下来的明文只有标题、网址、摘要和日期，存下来供后续对话回传
                             val src = items.filter { it.str("type") != "web_search_tool_result_error" }.mapNotNull { r ->
-                                r.str("url")?.takeIf { it.isNotBlank() }?.let { Source(r.str("title") ?: it, it) }
+                                r.str("url")?.takeIf { it.isNotBlank() }?.let { Source(r.str("title") ?: it, it, snippet = snippetOf(r)) }
                             }
                             if (src.isNotEmpty()) out += LlmEvent.Sources(src)
                             if (cb.str("kind") != null) {
@@ -220,6 +232,8 @@ object AnthropicAdapter : ProtocolAdapter {
                                     detail = if (error != null) "失败：$error" else "${src.size} 条",
                                     isError = error != null,
                                     text = src.take(8).joinToString("\n") { "· " + it.title.take(40) },
+                                    result = src.mapIndexed { i, s -> "[${i + 1}] ${s.title}\n${s.url}\n${s.snippet}".trim() }
+                                        .joinToString("\n\n"),
                                 )
                             }
                         }
@@ -228,12 +242,15 @@ object AnthropicAdapter : ProtocolAdapter {
                             val ok = c?.str("type") == "web_fetch_result"
                             val url = c?.str("url")
                             val title = c?.obj("content")?.str("title")?.takeIf { it.isNotBlank() }
+                            // DeepSeek 读取链接的正文是加密的（data 为空），Claude 的 web_fetch 会给出明文
+                            val data = c?.obj("content")?.obj("source")?.str("data").orEmpty()
                             if (ok && !url.isNullOrBlank()) out += LlmEvent.Sources(listOf(Source(title ?: url, url)))
                             out += LlmEvent.ServerStepDone(
                                 cb.str("tool_use_id").orEmpty(),
                                 detail = if (ok) "完成" else "失败：${c?.str("error_code") ?: "无法读取"}",
                                 isError = !ok,
                                 text = listOfNotNull(title, url).joinToString("\n"),
+                                result = listOfNotNull(title, url, data.takeIf { it.isNotBlank() }).joinToString("\n"),
                             )
                         }
                         "text" -> cb.str("text")?.takeIf { it.isNotEmpty() }?.let { b.acc.append(it); out += LlmEvent.Text(it) }
@@ -248,7 +265,9 @@ object AnthropicAdapter : ProtocolAdapter {
                         "text_delta" -> d.str("text")?.let { b.acc.append(it); out += LlmEvent.Text(it) }
                         "input_json_delta" -> d.str("partial_json")?.let { b.acc.append(it) }
                         "citations_delta" -> d.obj("citation")?.let { c ->
-                            c.str("url")?.let { out += LlmEvent.Sources(listOf(Source(c.str("title") ?: it, it))) }
+                            c.str("url")?.let {
+                                out += LlmEvent.Sources(listOf(Source(c.str("title") ?: it, it, cited = c.str("cited_text").orEmpty())))
+                            }
                         }
                     }
                 }

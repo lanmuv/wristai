@@ -33,6 +33,8 @@ data class Step(
     val ms: Long = 0,
     /** 思考段在 reasoning 里的字符数 */
     val len: Int = 0,
+    /** 工具返回内容（截断），后续对话时作为工具记录回传给模型，界面不显示 */
+    val result: String = "",
 )
 
 data class ToolOutput(

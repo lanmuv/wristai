@@ -92,7 +92,7 @@ fun AssistantMessage(
         val items = remember(steps, reasoning, live?.reasoningMs, live?.thinking, s.ui.showReasoning) {
             Process.items(steps, reasoning, live?.reasoningMs ?: msg.reasoningMs, streaming, live?.thinking == true, s.ui.showReasoning)
         }
-        ProcessView(msg.id, items, streaming)
+        ProcessView(msg.id, items, streaming, msg.durationMs)
         // 状态提示只在时间线上没有「进行中」的条目时显示，避免和步骤重复（「正在停止…」总是显示）
         val phase = live?.phase.orEmpty()
         val showPhase = streaming && (items.none { it.active } || phase == "正在停止…")
