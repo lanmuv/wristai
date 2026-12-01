@@ -302,7 +302,7 @@ class ChatEngine(private val app: WristApp) {
                     } else {
                         ""
                     }
-                useClient -> s.search.engine.label
+                useClient -> SearchClient.active(s)?.label ?: s.search.engine.label
                 else -> null
             }
             val hasToolLog = history.any { it.role == "assistant" && it.text.startsWith(ToolLog.OPEN) }

@@ -10,6 +10,8 @@ import com.wristai.llm.obj
 import com.wristai.llm.objects
 import com.wristai.llm.parseObj
 import com.wristai.llm.str
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -31,15 +33,51 @@ object SearchClient {
         ownKey(s, e).ifBlank { if (e == SearchEngine.DEEPSEEK) s.deepseekKey else "" }
     fun urlOf(s: AppSettings, e: SearchEngine = s.search.engine) = s.search.urls[e.name].orEmpty().ifBlank { e.defaultUrl }
 
-    /** 当前选中的引擎是否已配置好（有 Key / 有地址） */
-    fun configured(s: AppSettings): Boolean =
-        if (s.search.engine.needsKey) keyOf(s).isNotBlank() else urlOf(s).isNotBlank()
+    /** 某个引擎是否已配置好（有 Key / 有地址） */
+    fun ready(s: AppSettings, e: SearchEngine): Boolean =
+        if (e.needsKey) keyOf(s, e).isNotBlank() else urlOf(s, e).isNotBlank()
 
-    suspend fun search(s: AppSettings, query: String): List<SearchResult> = withContext(Dispatchers.IO) {
-        val engine = s.search.engine
+    /**
+     * 实际能用的引擎：选中的排第一，其它填过 Key 的依次作为备用。
+     * 以前只看选中的那个，没填 Key 就整个不提供搜索工具，模型只好去抓百度、必应的网页来「搜索」。
+     */
+    fun available(s: AppSettings): List<SearchEngine> =
+        (listOf(s.search.engine) + SearchEngine.entries).distinct().filter { ready(s, it) }
+
+    fun configured(s: AppSettings): Boolean = available(s).isNotEmpty()
+
+    /** 当前实际生效的引擎 */
+    fun active(s: AppSettings): SearchEngine? = available(s).firstOrNull()
+
+    class Outcome(val engine: SearchEngine, val results: List<SearchResult>)
+
+    suspend fun search(s: AppSettings, query: String): List<SearchResult> = searchAny(s, query).results
+
+    /** 依次尝试可用的引擎（最多 3 个），出错或没结果就换下一个 */
+    suspend fun searchAny(s: AppSettings, query: String): Outcome {
+        val engines = available(s).take(3)
+        if (engines.isEmpty()) throw LlmException("没有配置第三方搜索：在 设置 → 联网搜索 里填一个搜索引擎的 Key")
+        var error: Exception? = null
+        var empty: Outcome? = null
+        for (e in engines) {
+            try {
+                val r = searchWith(s, e, query)
+                if (r.isNotEmpty()) return Outcome(e, r)
+                if (empty == null) empty = Outcome(e, r)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (x: Exception) {
+                Log.w("WristAI", "${e.label} 搜索失败，换下一个", x)
+                if (error == null) error = x
+            }
+        }
+        return empty ?: throw error!!
+    }
+
+    suspend fun searchWith(s: AppSettings, engine: SearchEngine, query: String): List<SearchResult> = withContext(Dispatchers.IO) {
         val n = s.search.maxResults.coerceIn(1, 10)
-        val key = keyOf(s)
-        val url = urlOf(s)
+        val key = keyOf(s, engine)
+        val url = urlOf(s, engine)
         val req: Request = when (engine) {
             SearchEngine.DEEPSEEK -> post(url, buildJsonObject {
                 put("query", query.take(128))
@@ -59,7 +97,7 @@ object SearchClient {
             SearchEngine.EXA -> post(url, buildJsonObject {
                 put("query", query)
                 put("numResults", n)
-                putJsonObject("contents") { putJsonObject("text") { put("maxCharacters", 600) } }
+                putJsonObject("contents") { putJsonObject("text") { put("maxCharacters", 1500) } }
             }).header("x-api-key", key).build()
             SearchEngine.JINA -> Request.Builder()
                 .url(url.toHttpUrlOrNull()!!.newBuilder().addQueryParameter("q", query).build())
@@ -105,7 +143,7 @@ object SearchClient {
             SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), it.str("content").orEmpty().take(800))
         }
         SearchEngine.EXA -> o.arr("results")?.objects().orEmpty().map {
-            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), it.str("text").orEmpty().take(800))
+            SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), it.str("text").orEmpty().take(1500))
         }
         SearchEngine.JINA -> o.arr("data")?.objects().orEmpty().map {
             SearchResult(it.str("title").orEmpty(), it.str("url").orEmpty(), (it.str("description") ?: it.str("content")).orEmpty().take(800))

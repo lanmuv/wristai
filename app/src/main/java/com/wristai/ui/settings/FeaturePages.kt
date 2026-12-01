@@ -94,6 +94,18 @@ fun SearchPage(overlays: Overlays) {
             }
         }
         item {
+            val active = SearchClient.active(s)
+            val backups = SearchClient.available(s).drop(1).joinToString("、") { it.label }
+            Hint(
+                when {
+                    active == null -> "还没有可用的第三方搜索：填一个搜索引擎的 Key。没有原生搜索的模型将无法联网"
+                    active != se.engine -> "${se.engine.label} 还没配置好，暂时改用 ${active.label}" + if (backups.isNotEmpty()) "；失败时依次改用 $backups" else ""
+                    backups.isNotEmpty() -> "失败或没结果时依次改用：$backups"
+                    else -> "可以再给别的引擎填 Key，失败时自动换用"
+                },
+            )
+        }
+        item {
             ItemCard("每次结果数", "${se.maxResults} 条") {
                 overlays.pick("结果数", listOf(3, 5, 8, 10, 20).map { it to "$it 条" }, se.maxResults) { n -> set { it.copy(maxResults = n) } }
             }
@@ -102,8 +114,11 @@ fun SearchPage(overlays: Overlays) {
             ActionButton("测试搜索") {
                 overlays.input(TextRequest("搜索关键词", initial = "今天的新闻") { q ->
                     scope.launch {
-                        runCatching { SearchClient.search(app.settings.current, q) }
-                            .onSuccess { r -> notify(if (r.isEmpty()) "没有结果" else "✓ ${r.size} 条：${r.first().title.take(20)}") }
+                        runCatching { SearchClient.searchAny(app.settings.current, q) }
+                            .onSuccess { o ->
+                                val r = o.results
+                                notify(if (r.isEmpty()) "${o.engine.label}：没有结果" else "✓ ${o.engine.label} ${r.size} 条：${r.first().title.take(20)}")
+                            }
                             .onFailure { notify("✗ ${it.message}") }
                     }
                 })
@@ -153,7 +168,7 @@ fun AgentPage(overlays: Overlays) {
         item { ToggleCard("读取网页", a.fetchUrl, "抓取网页正文") { v -> set { it.copy(fetchUrl = v) } } }
         if (a.fetchUrl) {
             item {
-                ToggleCard("用 DeepSeek Fetch 读网页", a.deepseekFetch, "服务端抓取，能读更多网站；需 DeepSeek Key，失败自动改为本地抓取") { v ->
+                ToggleCard("服务端抓取网页", a.deepseekFetch, "用已填 Key 的 DeepSeek / Tavily / Exa / Jina 抓取（联网搜索里选中的优先），能读更多网站；都失败再本地抓取") { v ->
                     set { it.copy(deepseekFetch = v) }
                 }
             }

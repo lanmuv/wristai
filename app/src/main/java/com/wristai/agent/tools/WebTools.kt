@@ -5,6 +5,10 @@ import com.wristai.agent.ToolContext
 import com.wristai.agent.ToolOutput
 import com.wristai.agent.argStr
 import com.wristai.agent.schema
+import android.os.SystemClock
+import com.wristai.data.settings.AppSettings
+import com.wristai.data.settings.SearchEngine
+import com.wristai.data.settings.SearchMode
 import com.wristai.llm.Http
 import com.wristai.llm.awaitUse
 import com.wristai.llm.Source
@@ -23,6 +27,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.putJsonArray
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -33,34 +39,65 @@ object FetchUrlTool : AgentTool {
     override val name = "fetch_url"
     override val label = "读取网页"
     override val description = "抓取一个公开网页并返回正文文本（去掉导航、脚本等，最多约 3 万字），并列出页面里的图片直链。" +
-        "用于阅读搜索结果、新闻、文档详情，或从网页里找图片地址。只支持 http/https 公网地址；国内无法访问的网站（维基百科、谷歌等）会超时，不要尝试。"
+        "用于阅读搜索结果、新闻、文档详情，或从网页里找图片地址。只支持 http/https 公网地址；国内无法访问的网站（维基百科、谷歌等）会超时，不要尝试。" +
+        "需要搜索时用联网搜索工具，不要用它打开百度、必应、搜狗等搜索结果页。"
     override val parameters = schema(Triple("url", "string", "网页地址"))
-    override val timeoutMs = 40_000L
+    override val timeoutMs = 60_000L
 
     private const val MAX_BYTES = 4_000_000L
     private const val MAX_CHARS = 30_000
     private const val DEEPSEEK_FETCH = "https://api.deepseek.com/v1/tools/fetch"
-    /** DeepSeek Fetch 最多等这么久，超时就改本地抓取，留出剩下的时间 */
-    private const val DEEPSEEK_BUDGET_MS = 15_000L
+    private const val TAVILY_EXTRACT = "https://api.tavily.com/extract"
+    private const val EXA_CONTENTS = "https://api.exa.ai/contents"
+    private const val JINA_READER = "https://r.jina.ai/"
+    /** 单个服务端抓取最多等多久；所有服务端抓取加起来最多多久（剩下的时间留给本地抓取） */
+    private const val REMOTE_EACH_MS = 15_000L
+    private const val REMOTE_TOTAL_MS = 32_000L
+
+    /** 服务端抓取：名字 + 抓取函数（拿不到正文返回 null） */
+    private class Reader(val name: String, val read: suspend (String) -> ToolOutput?)
+
+    /**
+     * 可用的服务端抓取，按顺序尝试：搜索设置里选中的那家排第一，其余填过 Key 的依次备用。
+     * 服务端抓取能读更多网站（反爬、需要渲染的页面），国内网络也更稳。
+     */
+    private fun readers(s: AppSettings): List<Reader> {
+        if (!s.agent.deepseekFetch) return emptyList()
+        val all = buildList {
+            s.deepseekKey.takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.DEEPSEEK to Reader("DeepSeek") { deepseekFetch(it, k) }) }
+            SearchClient.ownKey(s, SearchEngine.TAVILY).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.TAVILY to Reader("Tavily") { tavilyExtract(it, k) }) }
+            SearchClient.ownKey(s, SearchEngine.EXA).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.EXA to Reader("Exa") { exaContents(it, k) }) }
+            SearchClient.ownKey(s, SearchEngine.JINA).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.JINA to Reader("Jina") { jinaRead(it, k) }) }
+        }
+        return all.sortedBy { if (it.first == s.search.engine) 0 else 1 }.map { it.second }
+    }
 
     override fun title(args: JsonObject) = "读取 ${args.argStr("url").toHttpUrlOrNull()?.host ?: "网页"}"
 
     override suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput {
         var url = args.argStr("url").trim().toHttpUrlOrNull() ?: return ToolOutput("网址无效", isError = true)
+        // 模型拿搜索引擎的结果页当搜索用：抓回来的大多是验证码、广告和残缺的列表，直接改走搜索 API
+        val s = ctx.settings
+        val q = searchQueryOf(url)
+        if (q != null && s.search.mode != SearchMode.OFF && SearchClient.configured(s)) {
+            return WebSearchTool.searchOutput(s, q, from = url.host)
+        }
         if (!isPublicAsync(url.host)) return ToolOutput("不允许访问内网地址", isError = true)
-        val dsKey = ctx.settings.deepseekKey
-        if (ctx.settings.agent.deepseekFetch && dsKey.isNotBlank()) {
-            val viaDs = withTimeoutOrNull(DEEPSEEK_BUDGET_MS) {
+        val started = SystemClock.elapsedRealtime()
+        for (r in readers(s)) {
+            val left = REMOTE_TOTAL_MS - (SystemClock.elapsedRealtime() - started)
+            if (left < 3_000) break
+            val out = withTimeoutOrNull(minOf(REMOTE_EACH_MS, left)) {
                 try {
-                    deepseekFetch(url.toString(), dsKey)
+                    r.read(url.toString())
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    android.util.Log.w("WristAI", "DeepSeek Fetch 失败，改用本地抓取", e)
+                    android.util.Log.w("WristAI", "${r.name} 抓取失败，换下一个", e)
                     null
                 }
             }
-            if (viaDs != null) return viaDs
+            if (out != null) return out.copy(summary = out.summary + " · " + r.name)
         }
         repeat(5) {
             if (!isPublicAsync(url.host)) return ToolOutput("不允许访问内网地址", isError = true)
@@ -101,23 +138,79 @@ object FetchUrlTool : AgentTool {
         )
     }
 
-    /** DeepSeek Fetch API：服务端抓取并转成 Markdown（含图片链接）。拿不到正文时返回 null，交给本地抓取 */
+    /** DeepSeek Fetch API：服务端抓取并转成 Markdown（含图片链接）。拿不到正文时返回 null，交给下一个 */
     private suspend fun deepseekFetch(url: String, key: String): ToolOutput? {
-        val body = buildJsonObject { put("url", url) }.toString().toRequestBody(Http.JSON_MEDIA)
-        val req = Request.Builder().url(DEEPSEEK_FETCH).header("Authorization", "Bearer $key").post(body).build()
-        val o = Http.client.newCall(req).awaitUse { resp ->
-            if (!resp.isSuccessful) throw Http.errorOf(resp)
-            parseObj(resp.body?.string().orEmpty())
-        } ?: return null
-        val content = o.str("content").orEmpty().trim()
-        if (content.isEmpty()) return null
-        val title = o.str("title").orEmpty().trim()
-        val text = if (title.isNotEmpty()) "标题：$title\n\n$content" else content
+        val req = Request.Builder().url(DEEPSEEK_FETCH).header("Authorization", "Bearer $key")
+            .post(buildJsonObject { put("url", url) }.toString().toRequestBody(Http.JSON_MEDIA)).build()
+        val o = callJson(req) ?: return null
+        return page(url, o.str("title"), o.str("content"))
+    }
+
+    /** Tavily Extract：返回 Markdown 正文（raw_content） */
+    internal suspend fun tavilyExtract(url: String, key: String): ToolOutput? {
+        val req = Request.Builder().url(TAVILY_EXTRACT).header("Authorization", "Bearer $key")
+            .post(buildJsonObject { putJsonArray("urls") { add(JsonPrimitive(url)) } }.toString().toRequestBody(Http.JSON_MEDIA)).build()
+        val r = callJson(req)?.arr("results")?.objects()?.firstOrNull() ?: return null
+        return page(url, r.str("title"), r.str("raw_content"))
+    }
+
+    /** Exa Contents：返回正文文本（有缓存，取不到时 Exa 会实时抓取） */
+    internal suspend fun exaContents(url: String, key: String): ToolOutput? {
+        val req = Request.Builder().url(EXA_CONTENTS).header("x-api-key", key)
+            .post(
+                buildJsonObject {
+                    putJsonArray("urls") { add(JsonPrimitive(url)) }
+                    put("text", true)
+                }.toString().toRequestBody(Http.JSON_MEDIA),
+            ).build()
+        val r = callJson(req)?.arr("results")?.objects()?.firstOrNull() ?: return null
+        return page(url, r.str("title"), r.str("text"))
+    }
+
+    /** Jina Reader：r.jina.ai/<网址>，返回 Markdown */
+    internal suspend fun jinaRead(url: String, key: String): ToolOutput? {
+        val req = Request.Builder().url(JINA_READER + url)
+            .header("Authorization", "Bearer $key")
+            .header("Accept", "application/json")
+            .build()
+        val d = callJson(req)?.obj("data") ?: return null
+        return page(url, d.str("title"), d.str("content"))
+    }
+
+    private suspend fun callJson(req: Request): JsonObject? = Http.client.newCall(req).awaitUse { resp ->
+        if (!resp.isSuccessful) throw Http.errorOf(resp)
+        parseObj(resp.body?.string().orEmpty())
+    }
+
+    /** 服务端抓取的结果统一成工具输出；正文太短（多半是验证页、空壳页）当作失败 */
+    private fun page(url: String, title: String?, content: String?): ToolOutput? {
+        val body = content.orEmpty().trim()
+        if (body.length < 50) return null
+        val t = title.orEmpty().trim()
+        val text = if (t.isNotEmpty()) "标题：$t\n\n$body" else body
         return ToolOutput(
             text.take(MAX_CHARS) + if (text.length > MAX_CHARS) "\n…（已截断）" else "",
             summary = "${text.length} 字",
-            sources = listOf(Source(title.ifEmpty { url.toHttpUrlOrNull()?.host ?: url }, url)),
+            sources = listOf(Source(t.ifEmpty { url.toHttpUrlOrNull()?.host ?: url }, url)),
         )
+    }
+
+    /** 搜索引擎结果页的关键词（百度、必应、搜狗、360、谷歌等）；不是结果页返回 null */
+    internal fun searchQueryOf(url: HttpUrl): String? {
+        val h = url.host.lowercase()
+        val p = url.encodedPath
+        fun q(vararg names: String) = names.firstNotNullOfOrNull { url.queryParameter(it)?.takeIf { v -> v.isNotBlank() } }
+        return when {
+            h.endsWith("baidu.com") && (p == "/s" || p.startsWith("/s/") || p == "/from=844b/s") -> q("wd", "word")
+            h.endsWith("bing.com") && p.startsWith("/search") -> q("q")
+            h.endsWith("sogou.com") && (p.startsWith("/web") || p.startsWith("/sogou") || p.startsWith("/s")) -> q("query", "keyword")
+            h.endsWith("so.com") && p == "/s" -> q("q")
+            h.endsWith("sm.cn") && p == "/s" -> q("q")
+            h == "so.toutiao.com" && p.startsWith("/search") -> q("keyword")
+            (h.startsWith("www.google.") || h.startsWith("google.")) && p == "/search" -> q("q")
+            h.endsWith("duckduckgo.com") -> q("q")
+            else -> null
+        }?.trim()
     }
 
     private fun extract(bytes: ByteArray, baseUrl: String): String {
@@ -171,12 +264,20 @@ object WebSearchTool : AgentTool {
 
     override fun title(args: JsonObject) = "搜索：${args.argStr("query").take(20)}"
 
-    override suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput {
-        val q = args.argStr("query")
-        val results = SearchClient.search(ctx.settings, q)
-        if (results.isEmpty()) return ToolOutput("没有搜索到结果", summary = "0 条")
-        val text = results.mapIndexed { i, r -> "[${i + 1}] ${r.title}\n${r.url}\n${r.snippet}" }.joinToString("\n\n")
-        return ToolOutput(text, summary = "${results.size} 条", sources = results.map { Source(it.title, it.url) })
+    override suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput = searchOutput(ctx.settings, args.argStr("query"))
+
+    /** from：模型原本想打开的搜索结果页（百度等），改走搜索 API 时在结果里注明 */
+    suspend fun searchOutput(s: AppSettings, q: String, from: String? = null): ToolOutput {
+        val out = SearchClient.searchAny(s, q)
+        val via = out.engine.label
+        val note = if (from != null) "（$from 的结果页已改用 $via 搜索「$q」）\n\n" else ""
+        if (out.results.isEmpty()) return ToolOutput(note + "没有搜索到结果", summary = "0 条 · $via")
+        val text = out.results.mapIndexed { i, r -> "[${i + 1}] ${r.title}\n${r.url}\n${r.snippet}" }.joinToString("\n\n")
+        return ToolOutput(
+            note + text,
+            summary = (if (from != null) "改用搜索 · " else "") + "${out.results.size} 条 · $via",
+            sources = out.results.map { Source(it.title, it.url, snippet = it.snippet) },
+        )
     }
 }
 
