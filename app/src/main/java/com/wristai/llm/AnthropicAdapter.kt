@@ -42,7 +42,13 @@ object AnthropicAdapter : ProtocolAdapter {
                 req.history.forEach { m ->
                     addJsonObject {
                         put("role", m.role)
-                        put("content", m.text)
+                        val replay = m.replay
+                        if (v == Vendor.DEEPSEEK && m.role == "assistant" && replay != null) {
+                            putJsonArray("content") {
+                                replay.forEach { add(it) }
+                                addJsonObject { put("type", "text"); put("text", m.replayText) }
+                            }
+                        } else put("content", m.text)
                     }
                 }
                 req.turn.forEach { item ->
@@ -127,9 +133,10 @@ object AnthropicAdapter : ProtocolAdapter {
             .build()
     }
 
-    /** DeepSeek 新联网工具：不能在「关思考 + 客户端工具」时使用（接口会报 400），其余情况都用 */
     fun useDeepSeekWebTools(req: LlmRequest): Boolean =
-        req.provider.vendor == Vendor.DEEPSEEK && !(req.effort == Effort.OFF && req.tools.isNotEmpty())
+        req.provider.vendor == Vendor.DEEPSEEK && !req.legacyWeb &&
+            !req.model.equals("deepseek-v4-pro", ignoreCase = true) &&
+            !(req.effort == Effort.OFF && req.tools.isNotEmpty())
 
     /** base 可以写到 /anthropic、/v1 或完整的 /v1/messages，都能拼对 */
     private fun messagesUrl(base: String): String {
@@ -191,6 +198,8 @@ object AnthropicAdapter : ProtocolAdapter {
         private var inputTokens = 0
         private var outputTokens = 0
         private var stop = "end_turn"
+        private var searchErrors = 0
+        private var searchSucceeded = false
 
         override fun onEvent(ev: SseEvent): List<LlmEvent> {
             val o = parseObj(ev.data) ?: return emptyList()
@@ -222,8 +231,12 @@ object AnthropicAdapter : ProtocolAdapter {
                                 is JsonObject -> listOf(c)
                                 else -> emptyList()
                             }
-                            // 结果正文是加密的（encrypted_content），之后的对话里服务端也会把这些块丢掉；
-                            // 能留下来的明文只有标题、网址、摘要和日期，存下来供后续对话回传
+                            // 部分查询成功时保留成功结果，不因单个错误重做整轮。
+                            for (item in items) {
+                                if (item.str("type") == "web_search_tool_result_error") searchErrors++
+                                else if (!item.str("url").isNullOrBlank()) searchSucceeded = true
+                            }
+                            // 新搜索块跨轮会被丢弃，明文摘要、日期和引用仍需进入 tool_log。
                             val src = items.filter { it.str("type") != "web_search_tool_result_error" }.mapNotNull { r ->
                                 r.str("url")?.takeIf { it.isNotBlank() }?.let { Source(r.str("title") ?: it, it, snippet = snippetOf(r)) }
                             }
@@ -280,7 +293,7 @@ object AnthropicAdapter : ProtocolAdapter {
                     done[idx] = b
                     when (b.type) {
                         "server_tool_use" -> if (!b.complete) {
-                            val q = parseArgs(b.acc.toString()).str("query")
+                            val q = serverInput(b).str("query")
                             if (!q.isNullOrBlank()) out += LlmEvent.SearchQuery(q)
                         }
                         "tool_use" -> calls += LlmEvent.ToolCall(
@@ -307,6 +320,38 @@ object AnthropicAdapter : ProtocolAdapter {
             val input = (u.int("input_tokens") ?: 0) + (u.int("cache_read_input_tokens") ?: 0) + (u.int("cache_creation_input_tokens") ?: 0)
             inputTokens = maxOf(inputTokens, input)
             u.int("output_tokens")?.let { outputTokens = maxOf(outputTokens, it) }
+        }
+
+        private fun serverInput(b: Block) = if (b.acc.isNotBlank()) parseArgs(b.acc.toString())
+            else b.start.obj("input") ?: JsonObject(emptyMap())
+
+        /** 跨轮实测可用：旧搜索结果、含签名的 read_link。整对保留，不重写签名或密文。 */
+        private fun replayBlocks(): JsonArray? {
+            if (vendor != Vendor.DEEPSEEK) return null
+            val uses = done.values.filter { it.type == "server_tool_use" }.associateBy { it.start.str("id") }
+            val pairs = buildJsonArray {
+                for (b in done.values) {
+                    val id = b.start.str("tool_use_id") ?: continue
+                    val use = uses[id] ?: continue
+                    when (b.type) {
+                        "web_search_tool_result" -> {
+                            if (use.start.str("name") != "web_search" || b.start.str("kind") != null ||
+                                b.start.arr("content")?.objects()?.none { !it.str("encrypted_content").isNullOrBlank() } != false
+                            ) continue
+                            add(JsonObject(use.start + ("input" to serverInput(use))))
+                        }
+                        "web_fetch_tool_result" -> {
+                            if (b.start.str("signature").isNullOrBlank() ||
+                                b.start.obj("content")?.str("type") != "web_fetch_result"
+                            ) continue
+                            add(use.start)
+                        }
+                        else -> continue
+                    }
+                    add(b.start)
+                }
+            }
+            return pairs.takeIf { it.isNotEmpty() }
         }
 
         /** 重建本轮 assistant 内容块，供工具循环原样回传 */
@@ -352,7 +397,10 @@ object AnthropicAdapter : ProtocolAdapter {
             val out = mutableListOf<LlmEvent>()
             out += calls
             if (inputTokens > 0 || outputTokens > 0) out += LlmEvent.Usage(inputTokens, outputTokens)
-            out += LlmEvent.Completed(rawContent(), if (calls.isNotEmpty()) "tool_use" else stop)
+            out += LlmEvent.Completed(
+                rawContent(), if (calls.isNotEmpty()) "tool_use" else stop,
+                replayBlocks(), searchFailed = searchErrors > 0 && !searchSucceeded,
+            )
             return out
         }
     }

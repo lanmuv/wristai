@@ -65,16 +65,56 @@ interface SessionDao {
     suspend fun deleteEmpty(keep: Long)
 }
 
+data class ToolRow(val id: Long, val steps: String, val sources: String)
+data class MessageDetails(val reasoning: String, val steps: String, val sources: String)
+data class ExportRow(val id: Long, val role: String, val content: String, val reasoning: String, val createdAt: Long)
+data class UserExcerpt(val id: Long, val content: String)
+
+// 兼容旧版的超大记录，避免一次把超出 CursorWindow 的工具 JSON 搬到应用进程。
+private const val TOOL_COLUMNS = "CASE WHEN length(CAST(steps AS BLOB)) <= 1048576 THEN steps ELSE '' END AS steps, " +
+    "CASE WHEN length(CAST(sources AS BLOB)) <= 393216 THEN sources ELSE '' END AS sources"
+private const val DISPLAY_COLUMNS = "id, sessionId, role, content, reasoningMs, status, error, model, " +
+    "inputTokens, outputTokens, createdAt, durationMs, '' AS steps, '' AS sources"
+private const val HISTORY_FILTER = "sessionId = :sid AND id > :upTo AND status IN (0,3) AND content != ''"
+
 @Dao
 interface MessageDao {
-    @Query("SELECT * FROM messages WHERE sessionId = :sid ORDER BY id")
+    /** 聊天列表不携带步骤、引用、思考全文；只有屏幕内的回答按需读取详情。 */
+    @Query("SELECT " + DISPLAY_COLUMNS + ", '' AS reasoning FROM messages WHERE sessionId = :sid ORDER BY id")
     fun observe(sid: Long): Flow<List<MessageEntity>>
+
+    @Query("SELECT reasoning, " + TOOL_COLUMNS + " FROM messages WHERE id = :id")
+    suspend fun details(id: Long): MessageDetails?
+
+    @Query("SELECT id, " + TOOL_COLUMNS + " FROM messages WHERE id IN (:ids)")
+    suspend fun tools(ids: List<Long>): List<ToolRow>
+
+    @Query("SELECT " + DISPLAY_COLUMNS + ", CASE WHEN :withReasoning THEN reasoning ELSE '' END AS reasoning " +
+        "FROM messages WHERE " + HISTORY_FILTER + " ORDER BY id DESC LIMIT :limit")
+    suspend fun recent(sid: Long, upTo: Long, limit: Int, withReasoning: Boolean): List<MessageEntity>
+
+    @Query("SELECT COALESCE(SUM(length(content) + length(steps) + length(sources)), 0) FROM messages WHERE " + HISTORY_FILTER)
+    suspend fun contextChars(sid: Long, upTo: Long): Long
+
+    @Query("SELECT id FROM messages WHERE " + HISTORY_FILTER + " ORDER BY id")
+    suspend fun historyIds(sid: Long, upTo: Long): List<Long>
+
+    @Query("""SELECT id, substr(content, 1, 6000) AS content FROM messages
+        WHERE sessionId = :sid AND role = 'user' AND status = 0 AND id < :answerId AND content != ''
+        ORDER BY id DESC LIMIT 1""")
+    suspend fun previousUser(sid: Long, answerId: Long): UserExcerpt?
+
+    @Query("SELECT COUNT(*) FROM messages WHERE sessionId = :sid AND role = 'assistant' AND status = 0 AND content != ''")
+    suspend fun answerCount(sid: Long): Int
+
+    @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE id = :id)")
+    suspend fun exists(id: Long): Boolean
+
+    @Query("SELECT id, role, content, reasoning, createdAt FROM messages WHERE sessionId = :sid ORDER BY id")
+    suspend fun exportRows(sid: Long): List<ExportRow>
 
     @Query("SELECT * FROM messages WHERE sessionId = :sid ORDER BY id")
     suspend fun list(sid: Long): List<MessageEntity>
-
-    @Query("SELECT id FROM messages WHERE sessionId = :sid ORDER BY id")
-    suspend fun ids(sid: Long): List<Long>
 
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun get(id: Long): MessageEntity?

@@ -13,7 +13,6 @@ import com.wristai.data.settings.Effort
 import com.wristai.data.settings.Protocol
 import com.wristai.data.settings.ProviderConfig
 import com.wristai.data.settings.Vendor
-import com.wristai.llm.Caps
 import com.wristai.llm.HistMsg
 import com.wristai.llm.Http
 import com.wristai.llm.LlmClient
@@ -46,6 +45,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonArray
 
 /** 正在生成中的回答（只在内存里，完成后落库） */
 @Immutable
@@ -283,7 +283,7 @@ class ChatEngine(private val app: WristApp) {
                 MessageEntity(sessionId = sid, role = "assistant", content = "", status = MsgStatus.STREAMING, model = s.model),
             )
         }
-        val acc = Accumulator(sid, asstId, myGen, s.model)
+        val acc = Accumulator(sid, asstId, myGen, s.model, provider?.let { replayScope(it, s.model) })
         var held = false
         var finalMsg: MessageEntity? = null
         try {
@@ -301,52 +301,46 @@ class ChatEngine(private val app: WristApp) {
                 }
             }
             val session = db.sessions().get(sid) ?: throw LlmException("会话已被删除")
-            val history = buildHistory(sid, asstId, session, s)
-
-            val nativeOk = Caps.nativeSearch(provider)
-            val (useNative, useClient) = searchAccess(s.search.mode, nativeOk, SearchClient.configured(s))
-            val tools = if (Caps.supportsFunctions(provider.protocol, s.model, useNative)) {
-                ToolRegistry.enabled(s, useClient)
-            } else emptyList()
-            val searchName = when {
-                useNative -> Caps.nativeSearchName(provider) +
-                    if (provider.vendor == Vendor.DEEPSEEK && provider.protocol == Protocol.ANTHROPIC) {
-                        "，能自己打开网页、读取用户消息里的链接"
-                    } else {
-                        ""
-                    }
-                useClient -> SearchClient.active(s)?.label ?: s.search.engine.label
-                else -> null
-            }
+            val history = buildHistory(sid, session, s, provider)
+            val search = SearchSession(s, provider, history)
             val hasToolLog = history.any { it.role == "assistant" && it.text.startsWith(ToolLog.OPEN) }
             val memories = db.memories().all()
-            val system = Prompts.system(s, session.summary, memories, tools, searchName, hasToolLog)
-            val ctx = ToolContext(app, s, db.memories(), useClient) { q, opts -> askUser(sid, myGen, q, opts) }
-            val kimiSearch = useNative && provider.vendor == Vendor.KIMI && provider.protocol == Protocol.OPENAI_CHAT
             val turn = mutableListOf<TurnItem>()
             val rounds = ToolRounds(s.agent.maxToolRounds)
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val last = rounds.finalRequest
-                val req = LlmRequest(
-                    provider = provider,
-                    model = s.model,
-                    system = if (last) {
-                        Prompts.system(s, session.summary, memories, emptyList(), null, hasToolLog) +
-                            "\n工具轮数已用完，请根据已有结果直接给出最终回答。"
-                    } else system,
-                    history = history,
-                    turn = turn.toList(),
-                    tools = if (last) emptyList() else tools.map { it.spec() },
-                    effort = s.effort,
-                    nativeSearch = useNative && !last,
-                    maxTokens = s.agent.maxOutputTokens,
+                val rollback = acc.checkpoint()
+                val calls = mutableListOf<LlmEvent.ToolCall>()
+                val result = search.request(
+                    make = {
+                        val tools = if (last) emptyList() else search.tools()
+                        val name = if (last) null else search.label(tools)
+                        val system = Prompts.system(s, session.summary, memories, tools, name, hasToolLog) +
+                            if (last) "\n工具轮数已用完，请根据已有结果直接给出最终回答。" else search.instruction()
+                        LlmRequest(
+                            provider = provider, model = s.model, system = system, history = history,
+                            turn = turn.toList(), tools = tools.map { it.spec() }, effort = s.effort,
+                            nativeSearch = search.native && !last, maxTokens = s.agent.maxOutputTokens,
+                        )
+                    },
+                    retry = { note ->
+                        rollback()
+                        acc.addStep(Step("search", "fallback", note))
+                    },
+                    send = { req ->
+                        calls.clear()
+                        streamWithRetry(req, acc, calls)
+                    },
                 )
-                val result = streamWithRetry(req, acc)
-                if (!rounds.continueTurn(result.calls.isNotEmpty(), result.stop)) break
+                acc.keepReplay(result.replay)
+                if (!rounds.continueTurn(calls.isNotEmpty(), result.stopReason)) break
                 turn += TurnItem.Assistant(result.raw)
-                if (result.calls.isEmpty()) continue // pause_turn 也消耗一轮，原样续上
-                val outputs = result.calls.map { call ->
+                if (calls.isEmpty()) continue // pause_turn 也消耗一轮，原样续上
+                val ctx = ToolContext(app, s, db.memories(), search.client) { q, opts -> askUser(sid, myGen, q, opts) }
+                val kimiSearch = search.native && provider.vendor == Vendor.KIMI && provider.protocol == Protocol.OPENAI_CHAT
+                val tools = search.tools()
+                val outputs = calls.map { call ->
                     currentCoroutineContext().ensureActive()
                     runTool(call, tools, ctx, acc, kimiSearch)
                 }
@@ -389,45 +383,48 @@ class ChatEngine(private val app: WristApp) {
         }
     }
 
-    private suspend fun buildHistory(sid: Long, asstId: Long, session: SessionEntity, s: AppSettings): List<HistMsg> {
-        val msgs = db.messages().list(sid)
-            .filter { it.id != asstId && it.id > session.summarizedUpTo }
-            .filter { it.content.isNotBlank() && (it.status == MsgStatus.DONE || it.status == MsgStatus.STOPPED) }
-            .takeLast(s.agent.historyLimit.coerceAtLeast(2))
-            .dropWhile { it.role != "user" }
-        // 工具记录从最新的回答往前带，总量不超过预算（压缩阈值的一半）；余额较少时只列调用，耗尽后不再附加
-        var budget = (s.agent.compressAt / 2).coerceAtLeast(TOOL_LOG_MIN_BUDGET)
-        val logs = HashMap<Long, String>()
-        msgs.asReversed().forEach { m ->
-            if (m.role != "assistant") return@forEach
-            if (budget <= 0) return@forEach
-            val log = toolLog(m, if (budget >= TOOL_LOG_MIN_ITEM) budget else 0)
-            if (log.length > budget) return@forEach
-            budget -= log.length
-            logs[m.id] = log
+    private suspend fun buildHistory(
+        sid: Long, session: SessionEntity, s: AppSettings, provider: ProviderConfig,
+    ): List<HistMsg> {
+        val reasoning = when (provider.protocol) {
+            Protocol.OPENAI_CHAT -> provider.vendor == Vendor.DEEPSEEK || provider.vendor == Vendor.KIMI
+            Protocol.OPENAI_RESPONSES -> provider.vendor == Vendor.DEEPSEEK
+            else -> false
         }
-        return msgs.map { m -> HistMsg(m.role, logs[m.id].orEmpty() + m.content, m.reasoning) }
+        val msgs = db.messages().recent(sid, session.summarizedUpTo, s.agent.historyLimit.coerceAtLeast(2), reasoning)
+            .asReversed().filter { it.content.isNotBlank() }.dropWhile { it.role != "user" }
+        val answers = msgs.asReversed().filter { it.role == "assistant" }
+        val history = HashMap<Long, HistMsg>()
+        val scope = replayScope(provider, s.model)
+        var budget = (s.agent.compressAt / 2).coerceAtLeast(TOOL_LOG_MIN_BUDGET)
+        // 按时间倒序分批查工具大字段，预算耗尽后不再读。原生块仅回传最近一条回答。
+        for (batch in answers.chunked(6)) {
+            if (budget <= 0) break
+            val rows = db.messages().tools(batch.map { it.id }).associateBy { it.id }
+            for (m in batch) {
+                if (budget <= 0) break
+                val row = rows[m.id] ?: continue
+                val h = StoredTools.decode(row.steps, row.sources).history(
+                    m.content, m.reasoning, if (budget >= TOOL_LOG_MIN_ITEM) budget else 0,
+                    scope.takeIf { m.id == answers.first().id && m.model == s.model },
+                )
+                val cost = h.text.length - m.content.length + (h.replay?.toString()?.toByteArray()?.size ?: 0)
+                if (cost > budget) continue
+                budget -= cost
+                history[m.id] = h
+            }
+        }
+        return msgs.map { history[it.id] ?: HistMsg(it.role, it.content, it.reasoning) }
     }
-
-    /** 某条回答的工具记录；limit <= 0 只列调用了什么 */
-    private fun toolLog(m: MessageEntity, limit: Int): String {
-        if (m.steps.isBlank() && m.sources.isBlank()) return ""
-        val steps = if (m.steps.isBlank()) emptyList() else
-            runCatching { Http.json.decodeFromString(ListSerializer(Step.serializer()), m.steps) }.getOrDefault(emptyList())
-        val sources = if (m.sources.isBlank()) emptyList() else
-            runCatching { Http.json.decodeFromString(ListSerializer(Source.serializer()), m.sources) }.getOrDefault(emptyList())
-        return ToolLog.build(steps, sources, limit)
-    }
-
-    private class RoundResult(val calls: List<LlmEvent.ToolCall>, val raw: kotlinx.serialization.json.JsonElement, val stop: String)
 
     /** 一次模型请求；在还没收到任何内容前遇到可重试错误时自动重试两次 */
-    private suspend fun streamWithRetry(req: LlmRequest, acc: Accumulator): RoundResult {
+    private suspend fun streamWithRetry(req: LlmRequest, acc: Accumulator, calls: MutableList<LlmEvent.ToolCall>): LlmEvent.Completed {
         var attempt = 0
         while (true) {
             val before = acc.mark()
             try {
-                return streamOnce(req, acc)
+                calls.clear()
+                return streamOnce(req, acc, calls)
             } catch (e: LlmException) {
                 if (!e.retryable || attempt >= 2 || acc.mark() != before) throw e
                 attempt++
@@ -440,10 +437,8 @@ class ChatEngine(private val app: WristApp) {
         }
     }
 
-    private suspend fun streamOnce(req: LlmRequest, acc: Accumulator): RoundResult {
-        val calls = mutableListOf<LlmEvent.ToolCall>()
-        var raw: kotlinx.serialization.json.JsonElement = kotlinx.serialization.json.JsonNull
-        var stop = "stop"
+    private suspend fun streamOnce(req: LlmRequest, acc: Accumulator, calls: MutableList<LlmEvent.ToolCall>): LlmEvent.Completed {
+        var result: LlmEvent.Completed? = null
         // 用量按「这次请求」取最大值：有的服务每个分片都带累计用量，直接相加会重复计算
         var usageIn = 0
         var usageOut = 0
@@ -463,15 +458,12 @@ class ChatEngine(private val app: WristApp) {
                     usageIn = maxOf(usageIn, ev.input)
                     usageOut = maxOf(usageOut, ev.output)
                 }
-                is LlmEvent.Completed -> {
-                    raw = ev.raw
-                    stop = ev.stopReason
-                }
+                is LlmEvent.Completed -> result = ev
             }
         }
         acc.addUsage(usageIn, usageOut)
         acc.publish(force = true)
-        return RoundResult(calls, raw, stop)
+        return result ?: throw LlmException("回答未正常结束")
     }
 
     private suspend fun runTool(
@@ -567,13 +559,12 @@ class ChatEngine(private val app: WristApp) {
     }
 
     private suspend fun runPostTasks(sid: Long, answer: MessageEntity, s: AppSettings, p: ProviderConfig, model: String) {
-        val msgs = db.messages().list(sid).filter { it.status == MsgStatus.DONE && it.content.isNotBlank() }
-        if (msgs.lastOrNull()?.id != answer.id) return
-        val user = msgs.lastOrNull { it.role == "user" && it.id < answer.id } ?: return
+        if (!db.messages().exists(answer.id)) return
+        val user = db.messages().previousUser(sid, answer.id) ?: return
         val lastUser = user.content
         val exchange = "用户：${lastUser.take(6000)}\n\n助手：${answer.content.take(12_000)}"
         val session = db.sessions().get(sid)
-        if (s.agent.autoTitle && session != null && !session.titleLocked && msgs.count { it.role == "assistant" } == 1) {
+        if (s.agent.autoTitle && session != null && !session.titleLocked && db.messages().answerCount(sid) == 1) {
             runCatching {
                 val title = aux(p, model, Prompts.TITLE, exchange, 40, allowTruncated = true)
                     .lineSequence().firstOrNull().orEmpty().trim().trim('"', '“', '”', '《', '》', '。').take(20)
@@ -602,7 +593,7 @@ class ChatEngine(private val app: WristApp) {
                 val existing = db.memories().all().joinToString("\n") { "- ${it.text}" }.ifBlank { "（暂无）" }
                 val out = aux(p, model, Prompts.MEMORY_EXTRACT, "已有记忆：\n$existing\n\n本轮对话：\n$exchange", 200)
                 db.withTransaction {
-                    if (db.messages().get(answer.id) == null || db.messages().get(user.id) == null) return@withTransaction
+                    if (!db.messages().exists(answer.id) || !db.messages().exists(user.id)) return@withTransaction
                     val known = db.memories().all().map { it.text }
                     out.lines().map { it.trim().trimStart('-', '•', '*', ' ') }
                         .filter { it.isNotBlank() && it != "无" && it.length <= 60 }
@@ -641,14 +632,11 @@ class ChatEngine(private val app: WristApp) {
 
     private suspend fun compress(sid: Long, s: AppSettings, generation: Long, force: Boolean): Boolean {
         val session = db.sessions().get(sid) ?: return false
-        val all = db.messages().list(sid)
-        val msgs = all.filter {
-            it.id > session.summarizedUpTo && it.content.isNotBlank() && (it.status == MsgStatus.DONE || it.status == MsgStatus.STOPPED)
-        }
-        // 工具记录也会随历史发出去，一起算进去
-        val total = estimateTokens(session.summary) +
-            msgs.sumOf { estimateTokens(it.content) + if (it.role == "assistant") estimateTokens(toolLog(it, Int.MAX_VALUE)) else 0 }
-        if (!force && total < s.agent.compressAt) return false
+        val upTo = session.summarizedUpTo
+        // 常规路径只返回一个整数，不解码整段历史的工具数据。序列化长度作为保守估计。
+        if (!force && estimateTokens(session.summary) + db.messages().contextChars(sid, upTo) * 0.75 < s.agent.compressAt) return false
+        val all = db.messages().recent(sid, upTo, -1, false).asReversed()
+        val msgs = all.filter { it.content.isNotBlank() }
         val end = compressionEnd(msgs, s.agent.keepRecent)
         if (end == 0) return false
         val old = msgs.take(end)
@@ -657,11 +645,17 @@ class ChatEngine(private val app: WristApp) {
         // 给较新的工具结果优先分配摘要输入预算，避免整页原文挤掉对话。
         var remaining = (s.agent.compressAt / 4).coerceIn(4000, 32000)
         val excerpts = mutableMapOf<Long, String>()
-        for (m in old.asReversed()) {
-            if (m.role != "assistant" || remaining < 400) continue
-            val log = toolLog(m, minOf(remaining, 2400))
-            remaining -= log.length
-            excerpts[m.id] = log
+        for (batch in old.asReversed().filter { it.role == "assistant" }.chunked(6)) {
+            if (remaining < 400) break
+            val rows = db.messages().tools(batch.map { it.id }).associateBy { it.id }
+            for (m in batch) {
+                if (remaining < 400) break
+                val row = rows[m.id] ?: continue
+                val tools = StoredTools.decode(row.steps, row.sources)
+                val log = ToolLog.build(tools.steps, tools.sources, minOf(remaining, 2400))
+                remaining -= log.length
+                excerpts[m.id] = log
+            }
         }
         val text = buildString {
             if (session.summary.isNotBlank()) append("【之前的摘要】\n").append(session.summary).append("\n\n")
@@ -678,7 +672,7 @@ class ChatEngine(private val app: WristApp) {
             // 等待模型期间可能删除了消息，不能把失效的摘要写回去。
             val now = db.sessions().get(sid) ?: return@withTransaction false
             if (now.summarizedUpTo != session.summarizedUpTo || now.summary != session.summary ||
-                db.messages().ids(sid) != all.map { it.id }
+                db.messages().historyIds(sid, upTo) != all.map { it.id }
             ) return@withTransaction false
             db.sessions().setSummary(sid, summary, old.last().id)
             true
@@ -690,6 +684,7 @@ class ChatEngine(private val app: WristApp) {
     /** 累积一次回答的全部内容，按节流频率推送到 live，并定期落库防止进程被杀丢失 */
     private inner class Accumulator(
         private val sid: Long, private val msgId: Long, private val generation: Long, private val model: String,
+        private val replayScope: String?,
     ) {
         val content = StringBuilder()
         val reasoning = StringBuilder()
@@ -708,6 +703,50 @@ class ChatEngine(private val app: WristApp) {
         private var lastSave = SystemClock.elapsedRealtime()
         /** 开始生成的时刻，用于记录整条回答的总耗时 */
         private val startedAt = SystemClock.elapsedRealtime()
+
+        private var replay: JsonArray? = null
+        private var lastContent = ""
+        private var lastReasoning = ""
+
+        fun keepReplay(blocks: JsonArray?) {
+            if (blocks == null || replayScope == null) return
+            if (blocks.toString().toByteArray().size <= StoredTools.MAX_REPLAY_BYTES) replay = blocks
+        }
+
+        /** 降级重发时只撤回本次模型流，保留已执行工具、先前轮次和实际 token 用量。 */
+        fun checkpoint(): () -> Unit {
+            endThinking()
+            val c = content.length
+            val r = reasoning.length
+            val ms = thinkMs
+            val previous = steps.toList()
+            val refs = LinkedHashMap(sources)
+            val indices = HashMap(serverSteps)
+            return {
+                content.setLength(c)
+                reasoning.setLength(r)
+                lastContent = ""
+                lastReasoning = ""
+                thinkMs = ms
+                thinking = false
+                steps.clear()
+                steps.addAll(previous)
+                sources.clear()
+                sources.putAll(refs)
+                serverSteps.clear()
+                serverSteps.putAll(indices)
+            }
+        }
+
+        private fun contentText(): String {
+            if (lastContent.length != content.length) lastContent = content.toString()
+            return lastContent
+        }
+
+        private fun reasoningText(): String {
+            if (lastReasoning.length != reasoning.length) lastReasoning = reasoning.toString()
+            return lastReasoning
+        }
 
         fun mark(): Int = content.length + reasoning.length + steps.size
 
@@ -823,14 +862,15 @@ class ChatEngine(private val app: WristApp) {
 
         fun publish(force: Boolean = false) {
             val now = SystemClock.elapsedRealtime()
-            if (!force && now - lastPublish < 120) return
+            val interval = if (content.length + reasoning.length > 8000) 240L else 120L
+            if (!force && now - lastPublish < interval) return
             lastPublish = now
             if (thinking) syncThink(now - thinkStart)
             val state = LiveState(
                 sessionId = sid,
                 messageId = msgId,
-                content = content.toString(),
-                reasoning = reasoning.toString(),
+                content = contentText(),
+                reasoning = reasoningText(),
                 reasoningMs = thinkMs + if (thinking) now - thinkStart else 0,
                 thinking = thinking,
                 steps = steps.toList(),
@@ -866,11 +906,11 @@ class ChatEngine(private val app: WristApp) {
                 sessionId = sid,
                 role = "assistant",
                 // 模型偶尔会模仿历史里附加的工具记录格式，落库前去掉
-                content = content.toString().replace(TOOL_LOG_ECHO, ""),
-                reasoning = reasoning.toString(),
+                content = contentText().replace(TOOL_LOG_ECHO, ""),
+                reasoning = reasoningText(),
                 reasoningMs = thinkMs + curThink,
-                steps = if (steps.isEmpty()) "" else Http.json.encodeToString(ListSerializer(Step.serializer()), steps),
-                sources = if (sources.isEmpty()) "" else Http.json.encodeToString(ListSerializer(Source.serializer()), sources.values.toList()),
+                steps = StoredTools.encodeSteps(steps, if (final) replay else null, replayScope),
+                sources = StoredTools.encodeSources(sources.values.toList()),
                 status = status,
                 error = error,
                 model = model,

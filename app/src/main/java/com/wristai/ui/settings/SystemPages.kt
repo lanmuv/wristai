@@ -237,7 +237,7 @@ fun BackupPage(overlays: Overlays) {
                             val all = app.db.sessions().all().map { se ->
                                 SessionExport(
                                     SessionEntityDto(se.title, se.starred, se.createdAt, se.summary),
-                                    app.db.messages().list(se.id).map { MessageDto(it.role, it.content, it.reasoning, it.createdAt) },
+                                    app.db.messages().exportRows(se.id).map { MessageDto(it.role, it.content, it.reasoning, it.createdAt) },
                                 )
                             }
                             chatsFile.writeText(Http.json.encodeToString(ListSerializer(SessionExport.serializer()), all))

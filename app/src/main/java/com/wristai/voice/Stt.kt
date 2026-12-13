@@ -38,7 +38,7 @@ fun interface BatchStt {
     suspend fun transcribe(pcm: ByteArray): String
 }
 
-/** 边录边识别的引擎（讯飞） */
+/** 边录边识别的引擎（讯飞、百炼实时） */
 interface StreamingStt {
     val partial: MutableStateFlow<String>
     fun feed(chunk: ByteArray)
@@ -55,7 +55,8 @@ object SttEngines {
             "siliconflow" -> BatchStt { openAiTranscribe("https://api.siliconflow.cn/v1", v("apiKey"), v("sttModel"), it) }
             "openai" -> BatchStt { openAiTranscribe(v("baseUrl"), v("apiKey"), v("sttModel"), it) }
             "zhipu" -> BatchStt { openAiTranscribe("https://open.bigmodel.cn/api/paas/v4", v("apiKey"), v("sttModel"), it) }
-            "dashscope" -> BatchStt { dashscope(v("apiKey"), v("sttModel"), it) }
+            "dashscope" -> if (DashscopeRealtimeStt.isRealtime(v("sttModel"))) null
+                else BatchStt { dashscope(v("apiKey"), v("sttModel"), it) }
             "volc" -> BatchStt { volc(v("apiKey"), v("appId"), v("token"), it) }
             "tencent" -> BatchStt { tencent(v("secretId"), v("secretKey"), it) }
             "baidu" -> BatchStt { baidu(v("apiKey"), v("secretKey"), it) }
@@ -67,6 +68,7 @@ object SttEngines {
         fun v(k: String) = VoicePlatforms.value(creds, platform, k)
         return when (platform) {
             "xfyun" -> XfyunIat(v("appId"), v("apiKey"), v("apiSecret"))
+            "dashscope" -> if (DashscopeRealtimeStt.isRealtime(v("sttModel"))) DashscopeRealtimeStt(v("apiKey"), v("sttModel").trim()) else null
             else -> null
         }
     }

@@ -50,7 +50,7 @@ object VoicePlatforms {
             "dashscope", "阿里云百炼",
             listOf(
                 Field("apiKey", "API Key", secret = true),
-                Field("sttModel", "识别模型", default = "qwen3-asr-flash"),
+                Field("sttModel", "识别模型", default = "qwen3-asr-flash-realtime"),
                 Field("ttsModel", "朗读模型", default = "qwen3-tts-flash"),
                 Field(
                     "voice", "音色", default = "Cherry",
@@ -58,6 +58,7 @@ object VoicePlatforms {
                 ),
             ),
             stt = true, tts = true,
+            note = "识别模型以 -realtime 结尾（默认 qwen3-asr-flash-realtime）时边说边出字；填 qwen3-asr-flash 则录完整段识别",
         ),
         VoicePlatform(
             "volc", "火山引擎·豆包语音",

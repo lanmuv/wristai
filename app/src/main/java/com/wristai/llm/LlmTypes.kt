@@ -3,11 +3,15 @@ package com.wristai.llm
 import com.wristai.data.settings.Effort
 import com.wristai.data.settings.ProviderConfig
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
-/** 已完成的历史消息（跨轮只传文本；DeepSeek 带工具时还需回传思考内容） */
-data class HistMsg(val role: String, val text: String, val reasoning: String = "")
+/** text 始终含纯文本后备。仅同一 DeepSeek 端点的最近一条回答可另带原生搜索块。 */
+data class HistMsg(
+    val role: String, val text: String, val reasoning: String = "",
+    val replay: JsonArray? = null, val replayText: String = text,
+)
 
 /** 本轮工具循环中产生的条目，原样回传给同一个协议 */
 sealed interface TurnItem {
@@ -31,6 +35,7 @@ data class LlmRequest(
     val effort: Effort = Effort.DEFAULT,
     val nativeSearch: Boolean = false,
     val maxTokens: Int = 4096,
+    val legacyWeb: Boolean = false,
 )
 
 @Serializable
@@ -64,7 +69,11 @@ sealed interface LlmEvent {
     data class ToolCall(val id: String, val name: String, val args: String) : LlmEvent
     data class Usage(val input: Int, val output: Int) : LlmEvent
     /** 本次请求结束：raw 为协议原生的 assistant 内容，供工具循环回传 */
-    data class Completed(val raw: JsonElement, val stopReason: String) : LlmEvent
+    data class Completed(
+        val raw: JsonElement, val stopReason: String,
+        val replay: JsonArray? = null,
+        val searchFailed: Boolean = false,
+    ) : LlmEvent
 }
 
 class LlmException(

@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -35,14 +36,16 @@ import com.wristai.agent.LiveState
 import com.wristai.agent.Step
 import com.wristai.data.db.MessageEntity
 import com.wristai.data.db.MsgStatus
-import com.wristai.llm.Http
+import com.wristai.WristApp
+import com.wristai.agent.StoredTools
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.wristai.llm.Source
 import com.wristai.ui.common.LocalSettings
 import com.wristai.ui.common.WIcons
 import com.wristai.ui.markdown.Markdown
 import com.wristai.ui.theme.LocalPalette
 import com.wristai.ui.theme.WColors
-import kotlinx.serialization.builtins.ListSerializer
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -78,9 +81,22 @@ fun AssistantMessage(
     val s = LocalSettings.current
     val p = LocalPalette.current
     val content = live?.content ?: msg.content
-    val reasoning = live?.reasoning ?: msg.reasoning
-    val steps: List<Step> = live?.steps ?: remember(msg.steps) { decode(msg.steps, Step.serializer()) }
-    val sources: List<Source> = live?.sources ?: remember(msg.sources) { decode(msg.sources, Source.serializer()) }
+    val details by produceState<Pair<String, StoredTools>?>(null, msg.id, msg.status, live != null) {
+        if (live == null && msg.status != MsgStatus.STREAMING) {
+            val row = WristApp.instance.db.messages().details(msg.id)
+            if (row != null) value = withContext(Dispatchers.Default) {
+                val tools = StoredTools.decode(row.steps, row.sources)
+                // 展示只要预览，不在组合树里保留工具全文和签名。
+                row.reasoning to StoredTools(
+                    tools.steps.map { it.copy(result = "", replay = null, replayScope = null) },
+                    tools.sources.map { it.copy(snippet = "", cited = "") },
+                )
+            }
+        }
+    }
+    val reasoning = live?.reasoning ?: details?.first.orEmpty()
+    val steps: List<Step> = live?.steps ?: details?.second?.steps.orEmpty()
+    val sources: List<Source> = live?.sources ?: details?.second?.sources.orEmpty()
     val streaming = live != null
 
     Column(
@@ -171,6 +187,3 @@ internal fun tokens(n: Int): String = when {
     n >= 1_000 -> "%.1fk".format(n / 1000.0)
     else -> n.toString()
 }
-
-private fun <T> decode(json: String, ser: kotlinx.serialization.KSerializer<T>): List<T> =
-    if (json.isBlank()) emptyList() else runCatching { Http.json.decodeFromString(ListSerializer(ser), json) }.getOrDefault(emptyList())
