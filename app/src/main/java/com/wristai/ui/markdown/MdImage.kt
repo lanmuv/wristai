@@ -52,7 +52,10 @@ import com.wristai.ui.common.LocalSettings
 import com.wristai.ui.theme.LocalPalette
 import com.wristai.ui.theme.WColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -81,25 +84,45 @@ object ImageLoader {
     private val mem = object : LruCache<String, ImageBitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ImageBitmap) = value.width * value.height * 4
     }
-    private val locks = HashMap<String, Mutex>()
+    /** 按地址分片加锁（同一张图不重复下载）；固定数量，不会像按地址建锁那样越积越多 */
+    private val locks = Array(16) { Mutex() }
+    /** 全局同时下载 + 解码的图片数：手表内存小，一条回答里多张大图同时解码容易 OOM */
+    private val slots = Semaphore(2)
+
+    /** 内存缓存的 key：data: 图片的地址本身就是整张图，别把它当 key 长期留在内存里 */
+    private fun key(url: String) = if (url.length > 512) "h:" + sha1(url) else url
 
     private val dir by lazy { File(WristApp.instance.cacheDir, "img").apply { mkdirs() } }
 
-    fun cached(url: String): ImageBitmap? = mem.get(url)
+    fun cached(url: String): ImageBitmap? = mem.get(key(url))
 
     /** 整个加载（含重定向）最多等这么久：国内连不上的图床不至于一直转圈 */
     private const val TIMEOUT_MS = 20_000L
 
     suspend fun load(url: String): ImageBitmap {
-        mem.get(url)?.let { return it }
-        val lock = synchronized(locks) { locks.getOrPut(url) { Mutex() } }
-        return lock.withLock {
-            mem.get(url) ?: run {
-                val bytes = withTimeoutOrNull(TIMEOUT_MS) { bytesOf(url) }
-                    ?: throw IOException("超时，该图片地址可能在国内无法访问")
-                withContext(Dispatchers.Default) { decode(bytes) }.also { mem.put(url, it) }
+        val k = key(url)
+        mem.get(k)?.let { return it }
+        val lock = locks[(url.hashCode() and Int.MAX_VALUE) % locks.size]
+        // 排队（同分片锁、全局并发槽）、下载、解码共用一个总超时
+        return withTimeoutOrNull(TIMEOUT_MS) {
+            lock.withLock {
+                mem.get(k) ?: slots.withPermit { fetchAndDecode(url, k) }
             }
+        } ?: throw IOException("超时，该图片地址可能在国内无法访问")
+    }
+
+    private suspend fun fetchAndDecode(url: String, k: String): ImageBitmap {
+        val bytes = bytesOf(url)
+        val bmp = try {
+            withContext(Dispatchers.Default) { decode(bytes) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 解码失败的数据（损坏的图、伪装成图片的错误页）不能留在磁盘缓存里，否则点重试永远读到同一份坏数据
+            if (!url.startsWith("data:")) withContext(NonCancellable + Dispatchers.IO) { File(dir, sha1(url)).delete() }
+            throw e
         }
+        return bmp.also { mem.put(k, it) }
     }
 
     /** 把各种异常变成手表上看得懂的一句话 */

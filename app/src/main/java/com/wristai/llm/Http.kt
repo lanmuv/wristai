@@ -114,17 +114,17 @@ suspend fun <T> Call.awaitUse(block: (Response) -> T): T = coroutineScope {
 data class SseEvent(val event: String?, val data: String)
 
 /**
- * 逐行解析 SSE：event: / data:（可多行）/ 空行分发。
+ * onEvent 返回 false 时立即结束读取。逐行解析 SSE：event: / data:（可多行）/ 空行分发。
  * 有些服务结尾不带空行，读到流尾时把缓存的事件也分发出去。
  */
-inline fun BufferedSource.forEachSse(onEvent: (SseEvent) -> Unit) {
+inline fun BufferedSource.forEachSse(onEvent: (SseEvent) -> Boolean) {
     var event: String? = null
     val data = StringBuilder()
     while (true) {
         val line = readUtf8Line() ?: break
         when {
             line.isEmpty() -> {
-                if (data.isNotEmpty()) onEvent(SseEvent(event, data.toString()))
+                if (data.isNotEmpty() && !onEvent(SseEvent(event, data.toString()))) return
                 event = null
                 data.setLength(0)
             }
@@ -135,7 +135,7 @@ inline fun BufferedSource.forEachSse(onEvent: (SseEvent) -> Unit) {
                 data.append(line.substring(5).removePrefix(" "))
             }
             // 少数服务直接逐行吐 JSON（非标准 SSE）
-            line.startsWith("{") -> onEvent(SseEvent(null, line))
+            line.startsWith("{") -> if (!onEvent(SseEvent(null, line))) return
         }
     }
     if (data.isNotEmpty()) onEvent(SseEvent(event, data.toString()))

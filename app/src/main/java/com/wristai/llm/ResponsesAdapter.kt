@@ -102,6 +102,8 @@ object ResponsesAdapter : ProtocolAdapter {
     override fun newParser(req: LlmRequest): StreamParser = Parser(req.provider.vendor)
 
     private class Parser(private val vendor: Vendor) : StreamParser {
+        override var terminal = false
+            private set
         private val echo = mutableListOf<JsonObject>()
         private val calls = mutableListOf<LlmEvent.ToolCall>()
         private var usage: LlmEvent.Usage? = null
@@ -122,9 +124,13 @@ object ResponsesAdapter : ProtocolAdapter {
                 }
                 "response.output_item.done" -> o.obj("item")?.let { out += onItemDone(it) }
                 "response.completed", "response.incomplete" -> {
+                    terminal = true
                     val r = o.obj("response")
                     r?.obj("usage")?.let { u -> usage = LlmEvent.Usage(u.int("input_tokens") ?: 0, u.int("output_tokens") ?: 0) }
-                    if (type == "response.incomplete") stop = r?.obj("incomplete_details")?.str("reason") ?: "length"
+                    if (type == "response.incomplete") {
+                        val reason = r?.obj("incomplete_details")?.str("reason")
+                        stop = if (reason == null || reason == "max_output_tokens" || reason == "length") "length" else "incomplete: $reason"
+                    }
                 }
                 "response.failed" -> throw LlmException(
                     o.obj("response")?.obj("error")?.str("message") ?: "生成失败",
@@ -177,6 +183,8 @@ object ResponsesAdapter : ProtocolAdapter {
         }
 
         override fun finish(): List<LlmEvent> {
+            if (!terminal) throw LlmException("连接提前结束，回答可能不完整", retryable = true)
+            checkFinish(stop, calls.isNotEmpty())
             val out = mutableListOf<LlmEvent>()
             out += calls
             usage?.let { out += it }

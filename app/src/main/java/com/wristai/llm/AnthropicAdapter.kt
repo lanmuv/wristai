@@ -183,6 +183,8 @@ object AnthropicAdapter : ProtocolAdapter {
     }
 
     private class Parser(private val vendor: Vendor) : StreamParser {
+        override var terminal = false
+            private set
         private val blocks = sortedMapOf<Int, Block>()
         private val done = sortedMapOf<Int, Block>()
         private val calls = mutableListOf<LlmEvent.ToolCall>()
@@ -194,6 +196,7 @@ object AnthropicAdapter : ProtocolAdapter {
             val o = parseObj(ev.data) ?: return emptyList()
             val out = mutableListOf<LlmEvent>()
             when (o.str("type") ?: ev.event) {
+                "message_stop" -> terminal = true
                 "message_start" -> o.obj("message")?.obj("usage")?.let(::takeUsage)
                 "content_block_start" -> {
                     val idx = o.int("index") ?: return out
@@ -344,6 +347,8 @@ object AnthropicAdapter : ProtocolAdapter {
         }
 
         override fun finish(): List<LlmEvent> {
+            if (!terminal) throw LlmException("连接提前结束，回答可能不完整", retryable = true)
+            checkFinish(stop, calls.isNotEmpty())
             val out = mutableListOf<LlmEvent>()
             out += calls
             if (inputTokens > 0 || outputTokens > 0) out += LlmEvent.Usage(inputTokens, outputTokens)

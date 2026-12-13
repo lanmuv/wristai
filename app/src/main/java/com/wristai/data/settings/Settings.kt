@@ -175,9 +175,9 @@ data class AppSettings(
     /** 设置格式版本，用于升级时迁移默认值 */
     val v: Int = 0,
 ) {
-    val provider: ProviderConfig? get() = providers.firstOrNull { it.id == providerId }
+    val provider: ProviderConfig? get() = providers.firstOrNull { it.enabled && it.id == providerId }
     /** 第一个填了 Key 的 DeepSeek 服务商的 Key（Search / Fetch API 共用） */
-    val deepseekKey: String get() = providers.firstOrNull { it.vendor == Vendor.DEEPSEEK && it.apiKey.isNotBlank() }?.apiKey.orEmpty()
+    val deepseekKey: String get() = providers.firstOrNull { it.enabled && it.vendor == Vendor.DEEPSEEK && it.apiKey.isNotBlank() }?.apiKey.orEmpty()
 
     val persona: Persona get() = personas.firstOrNull { it.id == personaId } ?: personas.firstOrNull() ?: Presets.defaultPersonas()[0]
 
@@ -220,7 +220,7 @@ data class AppSettings(
     }
 
     fun auxTarget(): Pair<ProviderConfig, String>? {
-        val aux = providers.firstOrNull { it.id == auxProviderId && it.apiKey.isNotBlank() }
+        val aux = providers.firstOrNull { it.enabled && it.id == auxProviderId && it.apiKey.isNotBlank() }
         if (aux != null && auxModel.isNotBlank()) return aux to auxModel
         val p = provider ?: return null
         return p to model

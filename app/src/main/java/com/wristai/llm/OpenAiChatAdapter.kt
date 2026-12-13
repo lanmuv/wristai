@@ -127,14 +127,19 @@ object OpenAiChatAdapter : ProtocolAdapter {
     private class Call(var id: String = "", var name: String = "", val args: StringBuilder = StringBuilder())
 
     private class Parser(private val vendor: Vendor) : StreamParser {
+        override var terminal = false
+            private set
         private val content = StringBuilder()
         private val reasoning = StringBuilder()
         private val calls = sortedMapOf<Int, Call>()
-        private var finish = "stop"
+        private var finish: String? = null
         private var searchAnnounced = false
 
         override fun onEvent(ev: SseEvent): List<LlmEvent> {
-            if (ev.data == "[DONE]") return emptyList()
+            if (ev.data.trim() == "[DONE]") {
+                terminal = true
+                return emptyList()
+            }
             val o = parseObj(ev.data) ?: return emptyList()
             o.obj("error")?.let { throw LlmException(it.str("message") ?: it.toString()) }
             val out = mutableListOf<LlmEvent>()
@@ -196,6 +201,10 @@ object OpenAiChatAdapter : ProtocolAdapter {
 
         override fun finish(): List<LlmEvent> {
             val out = mutableListOf<LlmEvent>()
+            // 兼容只发 finish_reason 后 EOF 的服务。正常流继续读取末尾 usage，直到 [DONE]。
+            if (!terminal && finish == null) throw LlmException("连接提前结束，回答可能不完整", retryable = true)
+            val reason = finish ?: "stop"
+            checkFinish(reason, calls.isNotEmpty())
             calls.forEach { (i, c) -> if (c.id.isEmpty()) c.id = "call_$i" }
             calls.values.forEach { c ->
                 if (c.name.startsWith("$")) out += LlmEvent.SearchStarted()
@@ -218,7 +227,7 @@ object OpenAiChatAdapter : ProtocolAdapter {
                     }
                 }
             }
-            out += LlmEvent.Completed(raw, if (calls.isNotEmpty()) "tool_calls" else finish)
+            out += LlmEvent.Completed(raw, if (calls.isNotEmpty()) "tool_calls" else reason)
             return out
         }
     }

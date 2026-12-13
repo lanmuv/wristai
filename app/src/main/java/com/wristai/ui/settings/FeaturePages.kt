@@ -106,8 +106,10 @@ fun SearchPage(overlays: Overlays) {
             )
         }
         item {
-            ItemCard("每次结果数", "${se.maxResults} 条") {
-                overlays.pick("结果数", listOf(3, 5, 8, 10, 20).map { it to "$it 条" }, se.maxResults) { n -> set { it.copy(maxResults = n) } }
+            // 各家搜索接口单次最多取 10 条（SearchClient 里也按 10 截断），不再提供 20
+            val shown = se.maxResults.coerceIn(1, 10)
+            ItemCard("每次结果数", "$shown 条") {
+                overlays.pick("结果数", listOf(3, 5, 8, 10).map { it to "$it 条" }, shown) { n -> set { it.copy(maxResults = n) } }
             }
         }
         item {

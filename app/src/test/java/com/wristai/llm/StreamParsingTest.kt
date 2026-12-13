@@ -15,6 +15,8 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertFalse
 import org.junit.Before
 import org.junit.Test
 
@@ -289,5 +291,104 @@ data: {"type":"response.output_item.added","item":{"type":"web_search_call"}}"""
         assertTrue(e is LlmException)
         assertTrue(e!!.message!!.contains("Invalid API key"))
         assertTrue(e.message!!.contains("401"))
+    }
+
+    private fun request(protocol: Protocol) = LlmRequest(
+        provider(if (protocol == Protocol.ANTHROPIC) Vendor.DEEPSEEK else Vendor.OPENAI, protocol),
+        "model", "", listOf(HistMsg("user", "q")),
+    )
+
+    @Test fun protocolTerminatorStopsReadingEvenWithTrailingData() {
+        val endings = mapOf(
+            Protocol.OPENAI_CHAT to "[DONE]",
+            Protocol.ANTHROPIC to """{"type":"message_stop"}""",
+            Protocol.OPENAI_RESPONSES to """{"type":"response.completed","response":{}}""",
+            Protocol.GEMINI to """{"candidates":[{"finishReason":"STOP"}]}""",
+        )
+        for ((protocol, end) in endings) {
+            server.enqueue(sse("data: $end", """data: {"type":"error","error":{"message":"must not parse"}}"""))
+            assertTrue(run(request(protocol)).last() is LlmEvent.Completed)
+        }
+    }
+
+    @Test fun prematureEofCannotCompleteOrExecuteTools() {
+        val partial = mapOf(
+            Protocol.OPENAI_CHAT to """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"run_js","arguments":"{"}}]}}]}""",
+            Protocol.ANTHROPIC to """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"a"}}""",
+            Protocol.OPENAI_RESPONSES to """{"type":"response.output_text.delta","delta":"a"}""",
+            Protocol.GEMINI to """{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}""",
+        )
+        for ((protocol, event) in partial) {
+            server.enqueue(sse("data: $event"))
+            val failure = assertThrows(LlmException::class.java) { run(request(protocol)) }
+            assertTrue(failure.message.orEmpty().contains("提前结束"))
+        }
+    }
+
+    @Test fun truncatedStreamsAreRejectedByAuxiliaryCalls() {
+        val cases = mapOf(
+            Protocol.OPENAI_CHAT to sse(
+                """data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}""",
+                "data: [DONE]",
+            ),
+            Protocol.ANTHROPIC to sse(
+                """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}}""",
+                """data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}""",
+                """data: {"type":"message_stop"}""",
+            ),
+            Protocol.OPENAI_RESPONSES to sse(
+                """data: {"type":"response.output_text.delta","delta":"partial"}""",
+                """data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}""",
+            ),
+            Protocol.GEMINI to sse(
+                """data: {"candidates":[{"content":{"parts":[{"text":"partial"}]},"finishReason":"MAX_TOKENS"}]}""",
+            ),
+        )
+        for ((protocol, response) in cases) {
+            server.enqueue(response)
+            val ex = assertThrows(LlmException::class.java) { runBlocking { LlmClient.complete(request(protocol)) } }
+            assertTrue(ex.message.orEmpty().contains("截断"))
+        }
+    }
+
+    @Test fun partialTextDeliveredBeforeTruncationAndNoToolExecuted() {
+        server.enqueue(sse(
+            """data: {"choices":[{"delta":{"content":"半段","tool_calls":[{"index":0,"function":{"name":"run_js","arguments":"{"}}]},"finish_reason":"length"}]}""",
+            "data: [DONE]",
+        ))
+        val events = mutableListOf<LlmEvent>()
+        val failure = assertThrows(LlmException::class.java) {
+            runBlocking { LlmClient.stream(request(Protocol.OPENAI_CHAT)).toList(events) }
+        }
+        assertTrue(failure.truncated)
+        assertEquals(listOf(LlmEvent.Text("半段")), events)
+    }
+
+    @Test fun explicitFinishWithoutDoneStillAcceptsUsageAtEof() {
+        server.enqueue(sse(
+            """data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}""",
+            """data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1}}""",
+        ))
+        val events = run(request(Protocol.OPENAI_CHAT))
+        assertTrue(events.contains(LlmEvent.Usage(4, 1)))
+        assertTrue(events.last() is LlmEvent.Completed)
+    }
+
+    @Test fun pauseTurnPreservedForAgentAndRejectedForSummary() {
+        repeat(2) {
+            server.enqueue(sse(
+                """data: {"type":"message_delta","delta":{"stop_reason":"pause_turn"}}""",
+                """data: {"type":"message_stop"}""",
+            ))
+        }
+        val req = request(Protocol.ANTHROPIC)
+        assertEquals("pause_turn", (run(req).last() as LlmEvent.Completed).stopReason)
+        assertThrows(LlmException::class.java) { runBlocking { LlmClient.complete(req) } }
+    }
+
+    @Test fun geminiNativeSearchAndFunctionAvailabilityAgree() {
+        assertFalse(Caps.supportsFunctions(Protocol.GEMINI, "gemini-2.5-pro", true))
+        assertTrue(Caps.supportsFunctions(Protocol.GEMINI, "gemini-2.5-pro", false))
+        assertTrue(Caps.supportsFunctions(Protocol.GEMINI, "gemini-3-pro", true))
     }
 }

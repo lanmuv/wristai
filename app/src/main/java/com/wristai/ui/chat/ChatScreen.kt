@@ -186,11 +186,11 @@ fun ChatScreen(active: Boolean) {
                     onStop = { engine.stop() },
                 )
             }
-            val a = ask
+            val a = ask?.takeIf { it.sessionId == sid }
             if (a != null) {
                 item(key = "ask") {
-                    AskPanel(a.question, a.options, onAnswer = { engine.answerAsk(it) }, onType = {
-                        overlays.input(TextRequest(a.question) { t -> if (t.isNotBlank()) engine.answerAsk(t) })
+                    AskPanel(a.question, a.options, onAnswer = { engine.answerAsk(a, it) }, onType = {
+                        overlays.input(TextRequest(a.question) { t -> if (t.isNotBlank()) engine.answerAsk(a, t) })
                     })
                 }
             } else if (!busy && suggestions.isNotEmpty() && s.agent.followUps) {

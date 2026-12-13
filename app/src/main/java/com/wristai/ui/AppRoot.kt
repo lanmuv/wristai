@@ -51,6 +51,10 @@ import kotlinx.coroutines.launch
 fun AppRoot(permissions: Permissions) {
     val app = WristApp.instance
     val settings by app.settings.state.collectAsState()
+    val warning by app.settings.warning.collectAsState()
+    LaunchedEffect(warning) {
+        warning?.let { android.widget.Toast.makeText(app, it, android.widget.Toast.LENGTH_LONG).show() }
+    }
     val overlays = remember { Overlays() }
     val mic by app.voice.mic.collectAsState()
 

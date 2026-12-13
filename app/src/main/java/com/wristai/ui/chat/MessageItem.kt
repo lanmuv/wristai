@@ -116,7 +116,9 @@ fun AssistantMessage(
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                 )
             }
-            MsgStatus.STOPPED -> if (!streaming) Text("（已停止）", fontSize = 11.sp, color = WColors.textFaint)
+            MsgStatus.STOPPED -> if (!streaming) Text(
+                msg.error.ifBlank { "（已停止）" }, fontSize = 11.sp, color = WColors.textFaint,
+            )
         }
         if (sources.isNotEmpty()) SourcesView(msg.id, sources)
         if (!streaming && content.isNotBlank()) {

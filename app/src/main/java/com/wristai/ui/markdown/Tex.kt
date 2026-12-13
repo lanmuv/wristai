@@ -65,7 +65,15 @@ object Tex {
     private const val SUB_SRC = "0123456789+-=()aehijklmnoprstuvx"
     private const val SUB_DST = "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ"
 
-    fun toUnicode(src: String): String = Reader(src).readAll().replace(Regex(" {2,}"), " ").trim()
+    /** 流式输出时公式经常是残缺的（如以 \not 结尾）；任何解析异常都退回原文，绝不能让渲染崩溃 */
+    fun toUnicode(src: String): String = try {
+        convert(src)
+    } catch (e: Throwable) {
+        src
+    }
+
+    /** 不带兜底的转换，测试用来确认残缺输入本身不会抛异常 */
+    internal fun convert(src: String): String = Reader(src).readAll().replace(Regex(" {2,}"), " ").trim()
 
     private fun script(s: String, sup: Boolean): String {
         val from = if (sup) SUP_SRC else SUB_SRC
@@ -125,6 +133,7 @@ object Tex {
         }
 
         fun readAtom(top: Boolean): String {
+            if (i >= s.length) return ""
             val c = s[i]
             return when {
                 c == '\\' -> readCommand()
@@ -189,7 +198,7 @@ object Tex {
                     if (x.length == 1) x + accents.getValue(name) else "$x${accents.getValue(name)}"
                 }
                 "not" -> {
-                    val x = readAtom(top = false)
+                    val x = readArg()
                     when (x) {
                         "=" -> "≠"
                         "∈" -> "∉"

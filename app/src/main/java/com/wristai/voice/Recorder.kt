@@ -53,9 +53,20 @@ class Recorder(
         var frames = 0
         try {
             rec.startRecording()
+            var emptyReads = 0
             while (coroutineContext.isActive && !stopRequested) {
+                if (SystemClock.elapsedRealtime() - t0 > maxMs) break
                 val n = rec.read(buf, 0, buf.size)
-                if (n <= 0) continue
+                // 负数是错误码（设备失效、录音服务异常），继续读只会空转耗电
+                if (n < 0) throw IllegalStateException("录音设备出错（$n）")
+                if (n == 0) {
+                    if (++emptyReads > MAX_EMPTY_READS) throw IllegalStateException("录音设备没有数据")
+                    Thread.sleep(10)
+                    continue
+                }
+                emptyReads = 0
+                // read() 阻塞期间可能已被取消 / 点了说完，这一帧不再处理
+                if (!coroutineContext.isActive || stopRequested) break
                 val chunk = buf.copyOf(n)
                 out.write(chunk)
                 onChunk?.invoke(chunk)
@@ -92,6 +103,9 @@ class Recorder(
     }
 
     companion object {
+        /** 连续读不到数据的次数上限（每次间隔 10ms，约 2 秒） */
+        private const val MAX_EMPTY_READS = 200
+
         const val RATE = 16000
         /** 40ms 一帧 = 1280 字节（讯飞建议的发送节奏） */
         const val CHUNK = 1280

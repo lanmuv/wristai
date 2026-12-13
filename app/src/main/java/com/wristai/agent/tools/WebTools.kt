@@ -8,7 +8,6 @@ import com.wristai.agent.schema
 import android.os.SystemClock
 import com.wristai.data.settings.AppSettings
 import com.wristai.data.settings.SearchEngine
-import com.wristai.data.settings.SearchMode
 import com.wristai.llm.Http
 import com.wristai.llm.awaitUse
 import com.wristai.llm.Source
@@ -79,7 +78,7 @@ object FetchUrlTool : AgentTool {
         // 模型拿搜索引擎的结果页当搜索用：抓回来的大多是验证码、广告和残缺的列表，直接改走搜索 API
         val s = ctx.settings
         val q = searchQueryOf(url)
-        if (q != null && s.search.mode != SearchMode.OFF && SearchClient.configured(s)) {
+        if (q != null && ctx.clientSearch) {
             return WebSearchTool.searchOutput(s, q, from = url.host)
         }
         if (!isPublicAsync(url.host)) return ToolOutput("不允许访问内网地址", isError = true)

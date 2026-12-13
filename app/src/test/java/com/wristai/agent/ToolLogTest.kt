@@ -45,4 +45,18 @@ class ToolLogTest {
         assertFalse(log.contains("售价"))
         assertEquals("", ToolLog.build(listOf(Step("think", "think", "思考")), emptyList(), 0))
     }
+
+    @Test fun titleAndUrlOnlySourcesSurvive() {
+        val log = ToolLog.build(emptyList(), listOf(Source("天气", "https://weather.example")), 1000)
+        assertTrue(log.contains("天气"))
+        assertTrue(log.contains("https://weather.example"))
+    }
+
+    @Test fun manyResultsAndHeadersFitHardLimit() {
+        val log = ToolLog.build(List(20) { steps[2] }, sources, 1500)
+        assertTrue(log.length <= 1500)
+        assertTrue(log.startsWith(ToolLog.OPEN))
+        assertTrue(log.trimEnd().endsWith(ToolLog.CLOSE))
+        assertTrue(log.contains("正文"))
+    }
 }

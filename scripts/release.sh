@@ -8,6 +8,15 @@ VC=$(grep '^versionCode=' version.properties | cut -d= -f2)
 VN=$(grep '^versionName=' version.properties | cut -d= -f2)
 APK=app/build/outputs/apk/release/app-release.apk
 [ -f "$APK" ] || { echo "找不到 $APK，先构建"; exit 1; }
+# 发布前核对安装包本身：包名、版本号必须和 version.properties 一致，且不能是 debug 签名
+# （构建失败时服务器上可能还留着上一版的 APK，不能把它当新版发出去）
+BT=$(ls -d /opt/android-sdk/build-tools/* | sort -V | tail -1)
+BADGING=$("$BT/aapt2" dump badging "$APK" | head -1)
+echo "$BADGING" | grep -Fq "name='com.wristai'" || { echo "包名不对：$BADGING"; exit 1; }
+echo "$BADGING" | grep -Fq "versionCode='$VC'" || { echo "APK 的 versionCode 不是 $VC：$BADGING"; exit 1; }
+echo "$BADGING" | grep -Fq "versionName='$VN'" || { echo "APK 的 versionName 不是 $VN：$BADGING"; exit 1; }
+CERT=$("$BT/apksigner" verify --print-certs "$APK") || { echo "签名校验失败"; exit 1; }
+echo "$CERT" | grep -Fq "CN=Android Debug" && { echo "这是 debug 签名的包，不能发布"; exit 1; }
 NAME="wristai-$VN.apk"
 SHA=$(sha256sum "$APK" | cut -d' ' -f1)
 SIZE=$(stat -c %s "$APK")

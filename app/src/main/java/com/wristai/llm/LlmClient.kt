@@ -41,7 +41,10 @@ object LlmClient {
                     val source = resp.body?.source() ?: throw LlmException("空响应")
                     val parser = adapter.newParser(req)
                     try {
-                        source.forEachSse { ev -> parser.onEvent(ev).forEach { send(it) } }
+                        source.forEachSse { ev ->
+                            parser.onEvent(ev).forEach { send(it) }
+                            !parser.terminal
+                        }
                     } catch (e: IOException) {
                         if (call.isCanceled()) throw e
                         throw LlmException("连接中断，回答可能不完整：${e.message ?: "网络错误"}", retryable = true)
@@ -72,9 +75,24 @@ object LlmClient {
     }.buffer(Channel.UNLIMITED)
 
     /** 非交互的辅助调用：收集全部正文（标题、追问、压缩等） */
-    suspend fun complete(req: LlmRequest): String {
+    /** [allowTruncated]：只取开头一部分就够用的调用（如标题），达到长度上限时返回已收到的正文 */
+    suspend fun complete(req: LlmRequest, allowTruncated: Boolean = false): String {
         val sb = StringBuilder()
-        stream(req).collect { if (it is LlmEvent.Text) sb.append(it.text) }
+        var completed = false
+        try {
+            stream(req).collect {
+                when (it) {
+                    is LlmEvent.Text -> sb.append(it.text)
+                    is LlmEvent.Completed -> completed = it.stopReason.lowercase() in setOf("end_turn", "stop", "stop_sequence")
+                    is LlmEvent.ToolCall -> throw LlmException("辅助调用意外返回了工具请求")
+                    else -> Unit
+                }
+            }
+        } catch (e: LlmException) {
+            if (allowTruncated && e.truncated && sb.isNotBlank()) return sb.toString().trim()
+            throw e
+        }
+        if (!completed) throw LlmException("辅助调用未正常完成")
         return sb.toString().trim()
     }
 

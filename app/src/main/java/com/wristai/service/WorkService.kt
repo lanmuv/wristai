@@ -70,12 +70,17 @@ class WorkService : Service() {
         /** 引用计数：生成和朗读可能重叠，全部结束才停服务 */
         private var refs = 0
 
+        /**
+         * 占用一个引用并确保服务在前台；返回是否成功占用。
+         * 只有返回 true 的调用方才能（且必须）调用一次 [stop]，否则会把别人的引用释放掉。
+         */
         @Synchronized
-        fun start(ctx: Context, text: String = "正在生成回答…") {
-            refs++
-            runCatching {
+        fun start(ctx: Context, text: String = "正在生成回答…"): Boolean {
+            val ok = runCatching {
                 ctx.startForegroundService(Intent(ctx, WorkService::class.java).putExtra(EXTRA_TEXT, text))
-            }
+            }.getOrNull() != null
+            if (ok) refs++
+            return ok
         }
 
         @Synchronized

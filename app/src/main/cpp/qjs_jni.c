@@ -119,11 +119,22 @@ Java_com_wristai_agent_js_QuickJs_nativeEval(JNIEnv *env, jclass clazz, jbyteArr
     memset(&st, 0, sizeof(st));
     st.deadline_ms = now_ms() + timeout_ms;
 
+    static const char init_fail[] = "{\"ok\":false,\"error\":\"内存不足，JS 引擎无法启动\",\"logs\":\"\"}";
     JSRuntime *rt = JS_NewRuntime();
+    if (!rt) {
+        free(src);
+        return to_bytes(env, init_fail, sizeof(init_fail) - 1);
+    }
     JS_SetMemoryLimit(rt, (size_t) mem_limit_mb * 1024 * 1024);
     JS_SetMaxStackSize(rt, 256 * 1024);
     JS_SetInterruptHandler(rt, interrupt_cb, &st);
     JSContext *ctx = JS_NewContext(rt);
+    if (!ctx) {
+        // 内存紧张时创建上下文可能失败，直接解引用会让整个进程崩溃
+        JS_FreeRuntime(rt);
+        free(src);
+        return to_bytes(env, init_fail, sizeof(init_fail) - 1);
+    }
     JS_SetContextOpaque(ctx, &st);
 
     JSValue global = JS_GetGlobalObject(ctx);

@@ -3,14 +3,15 @@ package com.wristai.agent
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import androidx.room.withTransaction
 import com.wristai.WristApp
 import com.wristai.data.db.MessageEntity
 import com.wristai.data.db.MsgStatus
 import com.wristai.data.db.SessionEntity
 import com.wristai.data.settings.AppSettings
 import com.wristai.data.settings.Effort
+import com.wristai.data.settings.Protocol
 import com.wristai.data.settings.ProviderConfig
-import com.wristai.data.settings.SearchMode
 import com.wristai.data.settings.Vendor
 import com.wristai.llm.Caps
 import com.wristai.llm.HistMsg
@@ -32,7 +33,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,7 +63,13 @@ data class LiveState(
 )
 
 /** ask_user 工具发起的提问 */
-class AskRequest(val question: String, val options: List<String>, val answer: CompletableDeferred<String>)
+class AskRequest(
+    val sessionId: Long,
+    internal val generation: Long,
+    val question: String,
+    val options: List<String>,
+    internal val answer: CompletableDeferred<String>,
+)
 
 class ChatEngine(private val app: WristApp) {
     private val db = app.db
@@ -88,12 +97,18 @@ class ChatEngine(private val app: WristApp) {
     private val _finished = MutableSharedFlow<MessageEntity>(extraBufferCapacity = 2)
     val finished = _finished.asSharedFlow()
 
-    @Volatile
-    private var job: Job? = null
-
-    /** 每次开始生成 +1；收尾时只清理属于自己这一轮的界面状态 */
-    @Volatile
-    private var gen = 0L
+    private val tasks = TurnTasks(
+        scope,
+        onBusy = { _busy.value = it },
+        onStopping = {
+            _ask.value = null
+            _live.value = _live.value?.copy(phase = "正在停止…")
+        },
+        onClear = {
+            _ask.value = null
+            _live.value = null
+        },
+    )
 
     init {
         scope.launch {
@@ -127,6 +142,7 @@ class ChatEngine(private val app: WristApp) {
 
     fun deleteSession(id: Long) = scope.launch {
         if (_live.value?.sessionId == id) stop()
+        postJobs.remove(id)?.cancel()
         db.sessions().delete(id)
         if (_sessionId.value == id) newSession()
     }
@@ -134,6 +150,9 @@ class ChatEngine(private val app: WristApp) {
     fun deleteUnstarred() = scope.launch {
         stop()
         db.sessions().deleteUnstarred()
+        for (sid in postJobs.keys.toList()) {
+            if (db.sessions().get(sid) == null) postJobs.remove(sid)?.cancel()
+        }
         if (_sessionId.value != 0L && db.sessions().get(_sessionId.value) == null) newSession()
     }
 
@@ -142,55 +161,60 @@ class ChatEngine(private val app: WristApp) {
     fun send(text: String) {
         val t = text.trim()
         if (t.isEmpty() || _busy.value) return
+        val original = _sessionId.value
         start {
-            var sid = _sessionId.value
-            if (sid == 0L || db.sessions().get(sid) == null) {
-                sid = db.sessions().insert(SessionEntity(title = t.take(16)))
-                openSession(sid)
+            val sid = db.withTransaction {
+                val id = if (original == 0L || db.sessions().get(original) == null) {
+                    db.sessions().insert(SessionEntity(title = t.take(16)))
+                } else original
+                db.messages().insert(MessageEntity(sessionId = id, role = "user", content = t))
+                db.sessions().setSuggestions(id, "")
+                db.sessions().touch(id)
+                id
             }
-            db.messages().insert(MessageEntity(sessionId = sid, role = "user", content = t))
-            db.sessions().setSuggestions(sid, "")
-            db.sessions().touch(sid)
+            if (sid != original) withContext(Dispatchers.Main.immediate) {
+                if (_sessionId.value == original) openSession(sid)
+            }
             sid
         }
     }
 
-    /** 重新生成某条回答（删掉它和之后的消息） */
-    fun regenerate(assistantMsgId: Long) {
-        if (_busy.value) return
-        start {
-            val m = db.messages().get(assistantMsgId) ?: return@start null
-            db.messages().deleteFrom(m.sessionId, m.id)
-            m.sessionId
-        }
+    fun regenerate(assistantMsgId: Long) = restart(assistantMsgId, keepMessage = false)
+
+    fun retryFrom(userMsgId: Long) = restart(userMsgId, keepMessage = true)
+
+    fun editAndResend(userMsgId: Long, newText: String) {
+        if (newText.isNotBlank()) restart(userMsgId, keepMessage = false, replacement = newText.trim())
     }
 
-    /** 原样重发一条用户消息：删掉它之后的所有消息，重新生成回答 */
-    fun retryFrom(userMsgId: Long) {
+    private fun restart(id: Long, keepMessage: Boolean, replacement: String? = null) {
         if (_busy.value) {
             notify("正在回答，先点停止再重试")
             return
         }
         start {
-            val m = db.messages().get(userMsgId) ?: return@start null
-            db.messages().deleteFrom(m.sessionId, m.id + 1)
+            db.withTransaction {
+                val m = db.messages().get(id) ?: return@withTransaction null
+                // 原样重试也必须使包含这个问题的摘要失效，否则问题会被历史过滤掉。
+                db.sessions().invalidateSummary(m.sessionId, id)
+                db.messages().deleteFrom(m.sessionId, if (keepMessage) id + 1 else id)
+                if (replacement != null) {
+                    db.messages().insert(MessageEntity(sessionId = m.sessionId, role = "user", content = replacement))
+                }
+                db.sessions().setSuggestions(m.sessionId, "")
+                m.sessionId
+            }
+        }
+    }
+
+    fun deleteMessage(id: Long) = scope.launch {
+        db.withTransaction {
+            val m = db.messages().get(id) ?: return@withTransaction
+            db.sessions().invalidateSummary(m.sessionId, id)
             db.sessions().setSuggestions(m.sessionId, "")
-            m.sessionId
+            db.messages().delete(id)
         }
     }
-
-    /** 修改一条用户消息并从那里重新开始 */
-    fun editAndResend(userMsgId: Long, newText: String) {
-        if (_busy.value || newText.isBlank()) return
-        start {
-            val m = db.messages().get(userMsgId) ?: return@start null
-            db.messages().deleteFrom(m.sessionId, m.id)
-            db.messages().insert(MessageEntity(sessionId = m.sessionId, role = "user", content = newText.trim()))
-            m.sessionId
-        }
-    }
-
-    fun deleteMessage(id: Long) = scope.launch { db.messages().delete(id) }
 
     /** 从某条消息处复制出一个新会话 */
     fun branchFrom(msgId: Long) = scope.launch {
@@ -205,99 +229,88 @@ class ChatEngine(private val app: WristApp) {
         notify("已创建分支会话")
     }
 
-    fun stop() {
-        _ask.value?.answer?.cancel()
-        _ask.value = null
-        val j = job ?: return
-        if (!j.isActive) return
-        j.cancel()
-        _live.value = _live.value?.copy(phase = "正在停止…")
-        // 兜底：网络调用都已可取消，正常会立刻结束；万一 3 秒后还没退出，先把界面放出来，旧任务稍后自己收尾
-        scope.launch {
-            delay(3000)
-            if (j.isActive && job === j) {
-                Log.w(TAG, "停止超时，强制释放界面")
-                gen++
-                job = null
-                _live.value = null
-                _busy.value = false
+    fun stop() = tasks.stop()
+
+    fun answerAsk(request: AskRequest, text: String) {
+        tasks.publish(request.generation) {
+            if (_ask.value === request && _sessionId.value == request.sessionId) {
+                _ask.value = null
+                request.answer.complete(text)
             }
         }
     }
 
-    fun answerAsk(text: String) {
-        val a = _ask.value ?: return
-        _ask.value = null
-        a.answer.complete(text)
-    }
-
-    /** 手动压缩当前会话上下文 */
     fun compressNow() {
         val sid = _sessionId.value
-        if (sid == 0L || _busy.value) return
-        scope.launch(Dispatchers.Default) {
-            _busy.value = true
+        if (sid == 0L) return
+        val s = settings.current
+        tasks.start { id ->
             try {
-                val ok = compress(sid, force = true)
-                notify(if (ok) "上下文已压缩" else "消息太少，无需压缩")
+                val ok = compress(sid, s, id, force = true)
+                tasks.publish(id) { notify(if (ok) "上下文已压缩" else "消息太少或已变化，无需压缩") }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                notify("压缩失败：${e.message}")
-            } finally {
-                _busy.value = false
+                tasks.publish(id) { notify("压缩失败：${e.message}") }
             }
         }
     }
 
-    /**
-     * prepare 返回要生成回答的会话 id（null 表示放弃）。
-     * 生成放在后台线程：长会话的历史整理、请求 JSON 拼装、逐字处理流式事件都不占 UI 线程，否则越聊越卡。
-     */
+    /** 整轮使用发送时的配置，准备和占位消息写入也受同一任务保护。 */
     private fun start(prepare: suspend () -> Long?) {
-        _busy.value = true
-        val myGen = ++gen
-        job = scope.launch(Dispatchers.Default) {
-            val sid = try {
-                prepare()
+        val s = settings.current
+        tasks.start task@{ id ->
+            try {
+                val sid = prepare() ?: return@task
+                generate(sid, id, s)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                null
+                Log.e(TAG, "对话任务失败", e)
+                tasks.publish(id) { notify("对话失败：${e.message}") }
             }
-            if (sid == null) {
-                if (gen == myGen) _busy.value = false
-                return@launch
-            }
-            generate(sid, myGen)
         }
     }
 
     // ---------------------------------------------------------------- 生成
 
-    private suspend fun generate(sid: Long, myGen: Long) {
-        val s = settings.current
+    private suspend fun generate(sid: Long, myGen: Long, s: AppSettings) {
         val provider = s.provider
-        val asstId = db.messages().insert(
-            MessageEntity(sessionId = sid, role = "assistant", content = "", status = MsgStatus.STREAMING, model = s.model),
-        )
-        val acc = Accumulator(sid, asstId)
-        _live.value = LiveState(sid, asstId, phase = "连接中…")
-        if (s.ui.backgroundWork) WorkService.start(app)
+        currentCoroutineContext().ensureActive()
+        // 插入已提交但恢复协程前收到取消时，也要拿到 id，才能写回 STOPPED。
+        val asstId = withContext(NonCancellable) {
+            db.messages().insert(
+                MessageEntity(sessionId = sid, role = "assistant", content = "", status = MsgStatus.STREAMING, model = s.model),
+            )
+        }
+        val acc = Accumulator(sid, asstId, myGen, s.model)
+        var held = false
         var finalMsg: MessageEntity? = null
         try {
-            if (provider == null) throw LlmException("请先在 设置 → 模型服务 里添加并选择一个服务商")
+            currentCoroutineContext().ensureActive()
+            tasks.publish(myGen) { _live.value = LiveState(sid, asstId, phase = "连接中…") }
+            if (s.ui.backgroundWork) held = WorkService.start(app)
+            if (provider == null) throw LlmException("请先在 设置 → 模型服务 里添加并选择一个已启用的服务商")
             if (s.agent.compress) {
-                runCatching { compress(sid, force = false) }.onFailure { Log.w(TAG, "压缩失败", it) }
+                try {
+                    compress(sid, s, myGen, force = false)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "压缩失败", e)
+                }
             }
             val session = db.sessions().get(sid) ?: throw LlmException("会话已被删除")
             val history = buildHistory(sid, asstId, session, s)
 
             val nativeOk = Caps.nativeSearch(provider)
-            val mode = s.search.mode
-            val useNative = nativeOk && (mode == SearchMode.AUTO || mode == SearchMode.NATIVE)
-            val useClient = SearchClient.configured(s) &&
-                (mode == SearchMode.CLIENT || (mode == SearchMode.AUTO && !nativeOk))
-            var tools = ToolRegistry.enabled(s, useClient)
+            val (useNative, useClient) = searchAccess(s.search.mode, nativeOk, SearchClient.configured(s))
+            val tools = if (Caps.supportsFunctions(provider.protocol, s.model, useNative)) {
+                ToolRegistry.enabled(s, useClient)
+            } else emptyList()
             val searchName = when {
                 useNative -> Caps.nativeSearchName(provider) +
-                    if (provider.vendor == Vendor.DEEPSEEK && provider.protocol == com.wristai.data.settings.Protocol.ANTHROPIC) {
+                    if (provider.vendor == Vendor.DEEPSEEK && provider.protocol == Protocol.ANTHROPIC) {
                         "，能自己打开网页、读取用户消息里的链接"
                     } else {
                         ""
@@ -306,33 +319,38 @@ class ChatEngine(private val app: WristApp) {
                 else -> null
             }
             val hasToolLog = history.any { it.role == "assistant" && it.text.startsWith(ToolLog.OPEN) }
-            val system = Prompts.system(s, session.summary, db.memories().all(), tools, searchName, hasToolLog)
-            val ctx = ToolContext(app, s, db.memories()) { q, opts -> askUser(q, opts) }
-
+            val memories = db.memories().all()
+            val system = Prompts.system(s, session.summary, memories, tools, searchName, hasToolLog)
+            val ctx = ToolContext(app, s, db.memories(), useClient) { q, opts -> askUser(sid, myGen, q, opts) }
+            val kimiSearch = useNative && provider.vendor == Vendor.KIMI && provider.protocol == Protocol.OPENAI_CHAT
             val turn = mutableListOf<TurnItem>()
-            var round = 0
+            val rounds = ToolRounds(s.agent.maxToolRounds)
             while (true) {
+                currentCoroutineContext().ensureActive()
+                val last = rounds.finalRequest
                 val req = LlmRequest(
                     provider = provider,
                     model = s.model,
-                    system = system,
+                    system = if (last) {
+                        Prompts.system(s, session.summary, memories, emptyList(), null, hasToolLog) +
+                            "\n工具轮数已用完，请根据已有结果直接给出最终回答。"
+                    } else system,
                     history = history,
                     turn = turn.toList(),
-                    tools = tools.map { it.spec() },
+                    tools = if (last) emptyList() else tools.map { it.spec() },
                     effort = s.effort,
-                    nativeSearch = useNative,
+                    nativeSearch = useNative && !last,
                     maxTokens = s.agent.maxOutputTokens,
                 )
                 val result = streamWithRetry(req, acc)
-                if (result.calls.isEmpty() && result.stop != "pause_turn") break
+                if (!rounds.continueTurn(result.calls.isNotEmpty(), result.stop)) break
                 turn += TurnItem.Assistant(result.raw)
-                if (result.calls.isEmpty()) continue // pause_turn：服务端搜索未完，原样续上
-
-                val outputs = result.calls.map { call -> runTool(call, tools, ctx, acc) }
+                if (result.calls.isEmpty()) continue // pause_turn 也消耗一轮，原样续上
+                val outputs = result.calls.map { call ->
+                    currentCoroutineContext().ensureActive()
+                    runTool(call, tools, ctx, acc, kimiSearch)
+                }
                 turn += TurnItem.ToolResults(outputs)
-                round++
-                // 达到轮数上限：最后一轮不再提供工具，逼模型给出答案
-                if (round >= s.agent.maxToolRounds) tools = emptyList()
                 acc.phase = "思考中…"
                 acc.publish(force = true)
             }
@@ -341,25 +359,33 @@ class ChatEngine(private val app: WristApp) {
         } catch (e: CancellationException) {
             finalMsg = acc.toEntity(MsgStatus.STOPPED)
         } catch (e: Exception) {
-            Log.e(TAG, "生成失败", e)
-            finalMsg = acc.toEntity(MsgStatus.ERROR, error = e.message ?: e.javaClass.simpleName)
+            // 截断正文仍可供下一轮“继续”使用，不进入自动朗读、标题或记忆提取。
+            if (e is LlmException && e.truncated && acc.content.isNotBlank()) {
+                finalMsg = acc.toEntity(MsgStatus.STOPPED, error = e.message.orEmpty())
+            } else {
+                Log.e(TAG, "生成失败", e)
+                finalMsg = acc.toEntity(MsgStatus.ERROR, error = e.message ?: e.javaClass.simpleName)
+            }
         } finally {
-            withContext(NonCancellable) {
-                finalMsg?.let { db.messages().update(it) }
-                db.sessions().touch(sid)
-                // 被强制释放过的旧任务不要清掉新一轮生成的状态
-                if (gen == myGen) {
-                    _live.value = null
-                    _ask.value = null
-                    _busy.value = false
+            try {
+                withContext(NonCancellable) {
+                    finalMsg?.let { db.messages().update(it) }
+                    db.sessions().touch(sid)
                 }
-                WorkService.stop(app)
+            } catch (e: Exception) {
+                Log.e(TAG, "回答保存失败", e)
+                finalMsg = null
+                tasks.publish(myGen) { notify("回答保存失败，请检查存储空间") }
+            } finally {
+                if (held) WorkService.stop(app)
             }
         }
         val done = finalMsg ?: return
-        if (done.status == MsgStatus.DONE) {
-            _finished.tryEmit(done)
-            launchPostTasks(sid, done)
+        if (done.status == MsgStatus.DONE) withContext(Dispatchers.Main.immediate) {
+            tasks.publish(myGen) {
+                _finished.tryEmit(done)
+                launchPostTasks(sid, done, s)
+            }
         }
     }
 
@@ -369,13 +395,14 @@ class ChatEngine(private val app: WristApp) {
             .filter { it.content.isNotBlank() && (it.status == MsgStatus.DONE || it.status == MsgStatus.STOPPED) }
             .takeLast(s.agent.historyLimit.coerceAtLeast(2))
             .dropWhile { it.role != "user" }
-        // 工具记录从最新的回答往前带，总量不超过预算（压缩阈值的一半）；超出预算的更早回答只列出调用了什么
+        // 工具记录从最新的回答往前带，总量不超过预算（压缩阈值的一半）；余额较少时只列调用，耗尽后不再附加
         var budget = (s.agent.compressAt / 2).coerceAtLeast(TOOL_LOG_MIN_BUDGET)
         val logs = HashMap<Long, String>()
         msgs.asReversed().forEach { m ->
             if (m.role != "assistant") return@forEach
-            val full = toolLog(m, budget)
-            val log = if (budget >= TOOL_LOG_MIN_ITEM || full.isEmpty()) full else toolLog(m, 0)
+            if (budget <= 0) return@forEach
+            val log = toolLog(m, if (budget >= TOOL_LOG_MIN_ITEM) budget else 0)
+            if (log.length > budget) return@forEach
             budget -= log.length
             logs[m.id] = log
         }
@@ -452,11 +479,11 @@ class ChatEngine(private val app: WristApp) {
         tools: List<AgentTool>,
         ctx: ToolContext,
         acc: Accumulator,
+        kimiSearch: Boolean,
     ): ToolResult {
         // Kimi 内置联网：把参数原样回传即可，由服务端执行搜索
-        if (call.name.startsWith("$")) return ToolResult(call.id, call.name, call.args)
+        if (kimiSearch && call.name == "\$web_search") return ToolResult(call.id, call.name, call.args)
         val tool = tools.firstOrNull { it.name == call.name }
-            ?: ToolRegistry.enabled(ctx.settings, true).firstOrNull { it.name == call.name }
         val args = parseArgs(call.args)
         if (tool == null) {
             acc.addStep(Step("tool", call.name, call.name, "未知工具", isError = true))
@@ -501,52 +528,81 @@ class ChatEngine(private val app: WristApp) {
         return "参数：" + a.take(300) + (if (a.length > 300) "…" else "") + "\n\n"
     }
 
-    private suspend fun askUser(question: String, options: List<String>): String {
+    private suspend fun askUser(sid: Long, id: Long, question: String, options: List<String>): String {
         val d = CompletableDeferred<String>()
-        _ask.value = AskRequest(question, options, d)
-        _live.value = _live.value?.copy(phase = "等你回答…")
+        val request = AskRequest(sid, id, question, options, d)
+        val published = tasks.publish(id) {
+            _ask.value = request
+            _live.value = _live.value?.copy(phase = "等你回答…")
+        }
+        if (!published) throw CancellationException()
         return try {
             d.await()
         } finally {
-            if (_ask.value?.answer === d) _ask.value = null
+            tasks.publish(id) { if (_ask.value === request) _ask.value = null }
         }
     }
 
     // ---------------------------------------------------------------- 辅助任务
 
-    private var postJob: Job? = null
+    // 主线程管理，每个会话只保留最新回答的辅助任务。SQL 写入还会再次核实回答身份。
+    private val postJobs = mutableMapOf<Long, Job>()
 
-    private fun launchPostTasks(sid: Long, answer: MessageEntity) {
-        val s = settings.current
+    private fun launchPostTasks(sid: Long, answer: MessageEntity, s: AppSettings) {
+        postJobs.remove(sid)?.cancel()
         val (p, model) = s.auxTarget() ?: return
-        postJob = scope.launch(Dispatchers.Default) {
-            val msgs = db.messages().list(sid).filter { it.status == MsgStatus.DONE && it.content.isNotBlank() }
-            val lastUser = msgs.lastOrNull { it.role == "user" && it.id < answer.id }?.content.orEmpty()
-            val exchange = "用户：${lastUser.take(6000)}\n\n助手：${answer.content.take(12_000)}"
+        val task = scope.launch(Dispatchers.Default) {
+            try {
+                runPostTasks(sid, answer, s, p, model)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "辅助任务失败", e)
+            }
+        }
+        postJobs[sid] = task
+        task.invokeOnCompletion {
+            scope.launch { if (postJobs[sid] === task) postJobs.remove(sid) }
+        }
+    }
 
-            val session = db.sessions().get(sid)
-            if (s.agent.autoTitle && session != null && !session.titleLocked && msgs.count { it.role == "assistant" } == 1) {
-                runCatching {
-                    val title = aux(p, model, Prompts.TITLE, exchange, 40)
-                        .lineSequence().firstOrNull().orEmpty().trim().trim('"', '“', '”', '《', '》', '。').take(20)
-                    if (title.isNotBlank()) db.sessions().rename(sid, title, locked = false)
-                }.onFailure { Log.w(TAG, "标题生成失败", it) }
+    private suspend fun runPostTasks(sid: Long, answer: MessageEntity, s: AppSettings, p: ProviderConfig, model: String) {
+        val msgs = db.messages().list(sid).filter { it.status == MsgStatus.DONE && it.content.isNotBlank() }
+        if (msgs.lastOrNull()?.id != answer.id) return
+        val user = msgs.lastOrNull { it.role == "user" && it.id < answer.id } ?: return
+        val lastUser = user.content
+        val exchange = "用户：${lastUser.take(6000)}\n\n助手：${answer.content.take(12_000)}"
+        val session = db.sessions().get(sid)
+        if (s.agent.autoTitle && session != null && !session.titleLocked && msgs.count { it.role == "assistant" } == 1) {
+            runCatching {
+                val title = aux(p, model, Prompts.TITLE, exchange, 40, allowTruncated = true)
+                    .lineSequence().firstOrNull().orEmpty().trim().trim('"', '“', '”', '《', '》', '。').take(20)
+                if (title.isNotBlank()) db.sessions().autoTitle(sid, answer.id, title)
+            }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "标题生成失败", it)
             }
-            if (s.agent.followUps) {
-                runCatching {
-                    val lines = aux(p, model, Prompts.FOLLOW_UPS, exchange, 120).lines()
-                        .map { it.trim().trimStart('-', '•', '*', ' ').replace(Regex("^\\d+[.、)]\\s*"), "") }
-                        .filter { it.length in 2..30 }
-                        .take(3)
-                    if (lines.isNotEmpty() && db.sessions().get(sid) != null) {
-                        db.sessions().setSuggestions(sid, Http.json.encodeToString(ListSerializer(String.serializer()), lines))
-                    }
-                }.onFailure { Log.w(TAG, "追问建议失败", it) }
+        }
+        if (s.agent.followUps) {
+            runCatching {
+                val lines = aux(p, model, Prompts.FOLLOW_UPS, exchange, 120).lines()
+                    .map { it.trim().trimStart('-', '•', '*', ' ').replace(Regex("^\\d+[.、)]\\s*"), "") }
+                    .filter { it.length in 2..30 }
+                    .take(3)
+                if (lines.isNotEmpty()) {
+                    db.sessions().latestSuggestions(sid, answer.id, Http.json.encodeToString(ListSerializer(String.serializer()), lines))
+                }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "追问建议失败", it)
             }
-            if (s.agent.memory && s.agent.autoMemory) {
-                runCatching {
-                    val existing = db.memories().all().joinToString("\n") { "- ${it.text}" }.ifBlank { "（暂无）" }
-                    val out = aux(p, model, Prompts.MEMORY_EXTRACT, "已有记忆：\n$existing\n\n本轮对话：\n$exchange", 200)
+        }
+        if (s.agent.memory && s.agent.autoMemory) {
+            runCatching {
+                val existing = db.memories().all().joinToString("\n") { "- ${it.text}" }.ifBlank { "（暂无）" }
+                val out = aux(p, model, Prompts.MEMORY_EXTRACT, "已有记忆：\n$existing\n\n本轮对话：\n$exchange", 200)
+                db.withTransaction {
+                    if (db.messages().get(answer.id) == null || db.messages().get(user.id) == null) return@withTransaction
                     val known = db.memories().all().map { it.text }
                     out.lines().map { it.trim().trimStart('-', '•', '*', ' ') }
                         .filter { it.isNotBlank() && it != "无" && it.length <= 60 }
@@ -554,13 +610,18 @@ class ChatEngine(private val app: WristApp) {
                         .take(3)
                         .forEach { db.memories().insert(com.wristai.data.db.MemoryEntity(text = it)) }
                     db.memories().trim(MAX_MEMORIES)
-                }.onFailure { Log.w(TAG, "记忆提取失败", it) }
+                }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "记忆提取失败", it)
             }
         }
     }
 
     /** 辅助调用：关闭思考、不带工具、不联网 */
-    private suspend fun aux(p: ProviderConfig, model: String, instruction: String, content: String, maxTokens: Int): String {
+    private suspend fun aux(
+        p: ProviderConfig, model: String, instruction: String, content: String, maxTokens: Int, allowTruncated: Boolean = false,
+    ): String {
         val fastOff = p.vendor in setOf(Vendor.DEEPSEEK, Vendor.QWEN, Vendor.GLM, Vendor.SILICONFLOW, Vendor.DOUBAO, Vendor.KIMI)
         return LlmClient.complete(
             LlmRequest(
@@ -571,45 +632,65 @@ class ChatEngine(private val app: WristApp) {
                 effort = if (fastOff) Effort.OFF else Effort.DEFAULT,
                 maxTokens = maxTokens,
             ),
+            allowTruncated,
         )
     }
 
     /** 估算 token：中文约 1 字 1 token，英文约 4 字符 1 token，这里统一按 0.75 粗算 */
     private fun estimateTokens(text: String) = (text.length * 0.75).toInt()
 
-    private suspend fun compress(sid: Long, force: Boolean): Boolean {
-        val s = settings.current
+    private suspend fun compress(sid: Long, s: AppSettings, generation: Long, force: Boolean): Boolean {
         val session = db.sessions().get(sid) ?: return false
-        val msgs = db.messages().list(sid).filter {
-            it.id > session.summarizedUpTo && it.content.isNotBlank() && it.status != MsgStatus.STREAMING
+        val all = db.messages().list(sid)
+        val msgs = all.filter {
+            it.id > session.summarizedUpTo && it.content.isNotBlank() && (it.status == MsgStatus.DONE || it.status == MsgStatus.STOPPED)
         }
         // 工具记录也会随历史发出去，一起算进去
         val total = estimateTokens(session.summary) +
             msgs.sumOf { estimateTokens(it.content) + if (it.role == "assistant") estimateTokens(toolLog(it, Int.MAX_VALUE)) else 0 }
         if (!force && total < s.agent.compressAt) return false
-        val keep = s.agent.keepRecent.coerceAtLeast(2)
-        if (msgs.size <= keep) return false
-        val old = msgs.dropLast(keep)
+        val end = compressionEnd(msgs, s.agent.keepRecent)
+        if (end == 0) return false
+        val old = msgs.take(end)
         val (p, model) = s.auxTarget() ?: return false
-        _live.value = _live.value?.copy(phase = "压缩上下文…")
+        tasks.publish(generation) { _live.value = _live.value?.copy(phase = "压缩上下文…") }
+        // 给较新的工具结果优先分配摘要输入预算，避免整页原文挤掉对话。
+        var remaining = (s.agent.compressAt / 4).coerceIn(4000, 32000)
+        val excerpts = mutableMapOf<Long, String>()
+        for (m in old.asReversed()) {
+            if (m.role != "assistant" || remaining < 400) continue
+            val log = toolLog(m, minOf(remaining, 2400))
+            remaining -= log.length
+            excerpts[m.id] = log
+        }
         val text = buildString {
             if (session.summary.isNotBlank()) append("【之前的摘要】\n").append(session.summary).append("\n\n")
             old.forEach {
                 append(if (it.role == "user") "用户：" else "助手：")
-                if (it.role == "assistant") append(toolLog(it, 0))
+                if (it.role == "assistant") append(excerpts[it.id].orEmpty())
                 append(it.content.take(20_000)).append("\n\n")
             }
         }
         val summary = aux(p, model, Prompts.COMPRESS, text, 2000)
         if (summary.isBlank()) return false
-        db.sessions().setSummary(sid, summary, old.last().id)
-        return true
+        currentCoroutineContext().ensureActive()
+        return db.withTransaction {
+            // 等待模型期间可能删除了消息，不能把失效的摘要写回去。
+            val now = db.sessions().get(sid) ?: return@withTransaction false
+            if (now.summarizedUpTo != session.summarizedUpTo || now.summary != session.summary ||
+                db.messages().ids(sid) != all.map { it.id }
+            ) return@withTransaction false
+            db.sessions().setSummary(sid, summary, old.last().id)
+            true
+        }
     }
 
     // ---------------------------------------------------------------- 流式累积
 
     /** 累积一次回答的全部内容，按节流频率推送到 live，并定期落库防止进程被杀丢失 */
-    private inner class Accumulator(private val sid: Long, private val msgId: Long) {
+    private inner class Accumulator(
+        private val sid: Long, private val msgId: Long, private val generation: Long, private val model: String,
+    ) {
         val content = StringBuilder()
         val reasoning = StringBuilder()
         private val steps = mutableListOf<Step>()
@@ -745,7 +826,7 @@ class ChatEngine(private val app: WristApp) {
             if (!force && now - lastPublish < 120) return
             lastPublish = now
             if (thinking) syncThink(now - thinkStart)
-            _live.value = LiveState(
+            val state = LiveState(
                 sessionId = sid,
                 messageId = msgId,
                 content = content.toString(),
@@ -756,11 +837,18 @@ class ChatEngine(private val app: WristApp) {
                 sources = sources.values.toList(),
                 phase = phase,
             )
+            if (!tasks.publish(generation) { _live.value = state }) return
             // 定期落库只为进程被杀时不丢内容；每次写库都会让聊天页重新查询整个会话，所以别太频繁
             if (now - lastSave > 10_000) {
                 lastSave = now
                 val snapshot = toEntity(MsgStatus.STREAMING, final = false)
-                scope.launch(Dispatchers.IO) { runCatching { db.messages().update(snapshot) } }
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        with(snapshot) {
+                            db.messages().saveSnapshot(id, content, reasoning, reasoningMs, steps, sources, inputTokens, outputTokens, durationMs)
+                        }
+                    }
+                }
             }
         }
 
@@ -785,7 +873,7 @@ class ChatEngine(private val app: WristApp) {
                 sources = if (sources.isEmpty()) "" else Http.json.encodeToString(ListSerializer(Source.serializer()), sources.values.toList()),
                 status = status,
                 error = error,
-                model = settings.current.model,
+                model = model,
                 inputTokens = inTokens,
                 outputTokens = outTokens,
                 durationMs = now - startedAt,

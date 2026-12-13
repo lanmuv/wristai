@@ -72,4 +72,5 @@ class LlmException(
     val httpCode: Int = 0,
     /** 网络错误 / 429 / 5xx 可以重试 */
     val retryable: Boolean = false,
+    val truncated: Boolean = false,
 ) : Exception(message)

@@ -1,0 +1,102 @@
+package com.wristai.agent
+
+import com.wristai.data.db.MessageEntity
+import com.wristai.data.settings.SearchMode
+import com.wristai.llm.LlmException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import org.junit.Assert.*
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class TurnTasksTest {
+    @Test fun cancelBeforeFirstDispatchReleasesBusy() = runTest {
+        val events = mutableListOf<Boolean>()
+        val tasks = TurnTasks(this, { events.add(it) }, {}, {}, StandardTestDispatcher(testScheduler))
+        tasks.start { fail("已取消的任务不应执行") }
+        tasks.start { fail("busy 时不应再启动任务") }
+        tasks.stop()
+        runCurrent()
+        assertEquals(listOf(true, false), events)
+    }
+
+    @Test fun watchdogReleasesOnlyItsOwnTurn() = runTest {
+        val stalled = CompletableDeferred<Unit>()
+        var busy = false
+        var cleared = 0
+        val tasks = TurnTasks(this, { busy = it }, {}, { cleared++ }, StandardTestDispatcher(testScheduler))
+        var old = 0L
+        tasks.start { id ->
+            old = id
+            try {
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) { stalled.await() }
+            }
+        }
+        runCurrent()
+        tasks.stop()
+        runCurrent()
+        assertFalse(tasks.publish(old) { fail() })
+        advanceTimeBy(3000)
+        assertTrue(busy)
+        runCurrent()
+        assertFalse(busy)
+        var current = 0L
+        tasks.start { current = it; awaitCancellation() }
+        runCurrent()
+        stalled.complete(Unit)
+        runCurrent()
+        assertTrue(busy)
+        assertEquals(1, cleared)
+        assertFalse(tasks.publish(old) { fail() })
+        assertTrue(tasks.publish(current) {})
+        tasks.stop()
+        runCurrent()
+        assertFalse(busy)
+        assertEquals(2, cleared)
+    }
+
+    @Test fun resultPageRewriteRequiresActualClientSearchAccess() {
+        assertFalse(searchAccess(SearchMode.OFF, true, true).client)
+        assertFalse(searchAccess(SearchMode.NATIVE, false, true).client)
+        assertFalse(searchAccess(SearchMode.AUTO, true, true).client)
+        assertTrue(searchAccess(SearchMode.AUTO, false, true).client)
+        assertTrue(searchAccess(SearchMode.CLIENT, true, true).client)
+        assertFalse(searchAccess(SearchMode.CLIENT, true, false).client)
+        assertFalse(searchAccess(SearchMode.CLIENT, true, true).native)
+    }
+
+    @Test fun pauseAndToolUseShareOneLimit() {
+        val rounds = ToolRounds(2)
+        assertTrue(rounds.continueTurn(false, "pause_turn"))
+        assertFalse(rounds.finalRequest)
+        assertTrue(rounds.continueTurn(true, "tool_use"))
+        assertTrue(rounds.finalRequest)
+        assertThrows(LlmException::class.java) { rounds.continueTurn(false, "pause_turn") }
+        assertThrows(LlmException::class.java) { rounds.continueTurn(true, "tool_calls") }
+        assertFalse(rounds.continueTurn(false, "end_turn"))
+    }
+
+    @Test fun compressionKeepsBothSidesOfExchange() {
+        val messages = List(14) { i ->
+            MessageEntity(id = i + 1L, sessionId = 1, role = if (i % 2 == 0) "user" else "assistant", content = "m$i")
+        }
+        assertEquals(2, compressionEnd(messages.take(13), 10))
+        assertEquals(4, compressionEnd(messages, 10))
+        assertEquals(0, compressionEnd(messages.take(11), 10))
+        assertEquals(0, compressionEnd(emptyList(), 10))
+        for (n in 1..14) {
+            val cut = compressionEnd(messages.take(n), 4)
+            assertEquals("user", messages[cut].role)
+            assertTrue(n - cut >= minOf(4, n))
+        }
+    }
+}

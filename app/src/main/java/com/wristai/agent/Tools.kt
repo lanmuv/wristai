@@ -49,6 +49,7 @@ class ToolContext(
     val app: Context,
     val settings: AppSettings,
     val memories: MemoryDao,
+    val clientSearch: Boolean,
     /** ask_user：挂起直到用户在界面上作答 */
     val ask: suspend (question: String, options: List<String>) -> String,
 )

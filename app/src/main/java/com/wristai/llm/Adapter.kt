@@ -15,13 +15,29 @@ interface ProtocolAdapter {
 }
 
 interface StreamParser {
+    /** 协议终止事件；不用等代理关闭 HTTP 响应。 */
+    val terminal: Boolean
+
     /** 解析一条 SSE 事件；遇到服务端错误事件时抛 LlmException */
     fun onEvent(ev: SseEvent): List<LlmEvent>
     /** 流结束：补发累积的工具调用、用量和 Completed */
     fun finish(): List<LlmEvent>
 }
 
+/** 只在已确认正常结束后才允许发出 ToolCall，截断的参数不能执行。 */
+internal fun checkFinish(reason: String, hasCalls: Boolean) {
+    when (reason.lowercase()) {
+        "stop", "end_turn", "stop_sequence", "pause_turn" -> Unit
+        "tool_calls", "tool_use" -> if (!hasCalls) throw LlmException("工具调用不完整")
+        "length", "max_tokens", "max_output_tokens" -> throw LlmException("达到输出长度上限，回答已截断", truncated = true)
+        else -> throw LlmException("回答未正常完成（${reason.take(64)}）")
+    }
+}
+
 object Caps {
+    fun supportsFunctions(protocol: Protocol, model: String, nativeSearch: Boolean): Boolean =
+        protocol != Protocol.GEMINI || !nativeSearch || model.contains("gemini-3")
+
     /** 该服务商 + 协议组合是否有服务端原生联网搜索 */
     fun nativeSearch(p: ProviderConfig): Boolean = when (p.protocol) {
         Protocol.ANTHROPIC -> p.vendor == Vendor.DEEPSEEK || p.vendor == Vendor.ANTHROPIC

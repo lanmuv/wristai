@@ -31,6 +31,17 @@ interface SessionDao {
     @Query("UPDATE sessions SET title = :title, titleLocked = :locked WHERE id = :id")
     suspend fun rename(id: Long, title: String, locked: Boolean)
 
+    @Query("""UPDATE sessions SET title = :title WHERE id = :id AND titleLocked = 0
+        AND EXISTS (SELECT 1 FROM messages WHERE sessionId = :id AND id = :answerId)""")
+    suspend fun autoTitle(id: Long, answerId: Long, title: String)
+
+    @Query("""UPDATE sessions SET suggestions = :json WHERE id = :id
+        AND (SELECT MAX(id) FROM messages WHERE sessionId = :id) = :answerId""")
+    suspend fun latestSuggestions(id: Long, answerId: Long, json: String)
+
+    @Query("UPDATE sessions SET summary = '', summarizedUpTo = 0 WHERE id = :sid AND summarizedUpTo >= :changedId")
+    suspend fun invalidateSummary(sid: Long, changedId: Long)
+
     @Query("UPDATE sessions SET starred = :starred WHERE id = :id")
     suspend fun setStarred(id: Long, starred: Boolean)
 
@@ -62,6 +73,9 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE sessionId = :sid ORDER BY id")
     suspend fun list(sid: Long): List<MessageEntity>
 
+    @Query("SELECT id FROM messages WHERE sessionId = :sid ORDER BY id")
+    suspend fun ids(sid: Long): List<Long>
+
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun get(id: Long): MessageEntity?
 
@@ -73,6 +87,15 @@ interface MessageDao {
 
     @Update
     suspend fun update(m: MessageEntity)
+
+    /** 终态落库后，排队中的旧快照不能再修改这条消息。 */
+    @Query("""UPDATE messages SET content = :content, reasoning = :reasoning, reasoningMs = :reasoningMs,
+        steps = :steps, sources = :sources, inputTokens = :inputTokens, outputTokens = :outputTokens,
+        durationMs = :durationMs WHERE id = :id AND status = 1""")
+    suspend fun saveSnapshot(
+        id: Long, content: String, reasoning: String, reasoningMs: Long, steps: String,
+        sources: String, inputTokens: Int, outputTokens: Int, durationMs: Long,
+    )
 
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun delete(id: Long)

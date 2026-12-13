@@ -33,8 +33,9 @@ object ToolLog {
         // 搜索结果已经在某一步的结果里列过的网址就不再重复摘要，只补被引用的原文
         val shownInSteps = bodies.joinToString("\n")
         val srcLines = if (!detailed) emptyList() else sources.mapNotNull { s ->
-            val snippet = s.snippet.takeIf { it.isNotBlank() && !shownInSteps.contains(s.url) }
-            if (snippet == null && s.cited.isBlank()) return@mapNotNull null
+            val shown = shownInSteps.contains(s.url)
+            if (s.url.isBlank() || (shown && s.cited.isBlank())) return@mapNotNull null
+            val snippet = s.snippet.takeIf { it.isNotBlank() && !shown }
             buildString {
                 append("· ").append(s.title.take(80)).append('\n').append("  ").append(s.url)
                 if (snippet != null) append('\n').append(snippet.prependIndent("  "))
@@ -56,7 +57,7 @@ object ToolLog {
         }
 
         if (heads.isEmpty() && srcShown.isEmpty()) return ""
-        return buildString {
+        val log = buildString {
             append(OPEN).append('\n')
             append(if (detailed) "我在这条回答之前调用工具的记录和结果：\n" else "我在这条回答之前调用过的工具：\n")
             heads.forEachIndexed { i, h ->
@@ -69,6 +70,11 @@ object ToolLog {
             }
             append(CLOSE).append("\n\n")
         }
+        if (!detailed || log.length <= limit) return log
+        // 标题、缩进、最小保留长度也要计入最终预算，截断时始终闭合标签。
+        val suffix = "…（已截断）\n$CLOSE\n\n"
+        if (limit < OPEN.length + 32 + suffix.length) return ""
+        return log.take(limit - suffix.length).trimEnd() + suffix
     }
 
     private fun cut(s: String, n: Int): String {

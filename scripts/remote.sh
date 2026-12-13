@@ -12,6 +12,8 @@ tar czf - --exclude=.git --exclude=build --exclude=app/build --exclude=app/.cxx 
       && cp /root/wristai-signing/signing.properties . \
       && printf 'sdk.dir=/opt/android-sdk\n' > local.properties"
 
+# 先把完整日志写到文件再过滤，退出码取 Gradle 本身的（管道末尾的 tail 会把构建失败掩盖成成功）
 ~/bsh "cd $REMOTE_DIR && export ANDROID_HOME=/opt/android-sdk && \
-  ( [ -x ./gradlew ] && ./gradlew --console=plain $TASKS || /opt/gradle-8.9/bin/gradle --console=plain $TASKS ) 2>&1 \
-  | grep -v -E '^(> Task|Download|\s*$)' | tail -80"
+  if [ -x ./gradlew ]; then G=./gradlew; else G=/opt/gradle-8.9/bin/gradle; fi; \
+  \$G --console=plain $TASKS > /tmp/wristai-gradle.log 2>&1; rc=\$?; \
+  grep -v -E '^(> Task|Download|\s*$)' /tmp/wristai-gradle.log | tail -80; exit \$rc"

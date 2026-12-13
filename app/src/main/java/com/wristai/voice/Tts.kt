@@ -12,6 +12,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -306,7 +307,7 @@ object TtsEngines {
             }
         })
         return try {
-            AudioClip(withTimeout(20_000) { done.await() }, AudioClip.Format.PCM, 16000)
+            AudioClip(withTimeoutOrNull(20_000) { done.await() } ?: throw LlmException("讯飞合成超时"), AudioClip.Format.PCM, 16000)
         } finally {
             ws.cancel()
         }

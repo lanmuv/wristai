@@ -16,6 +16,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -154,17 +155,16 @@ object SttEngines {
             }
             .post(body.toString().toRequestBody(Http.JSON_MEDIA))
             .build()
-        return withContext(Dispatchers.IO) {
-            Http.client.newCall(req).execute().use { resp ->
-                val status = resp.header("X-Api-Status-Code")
-                val text = resp.body?.string().orEmpty()
-                if (status == "20000003") return@use ""
-                if (status != null && status != "20000000") {
-                    throw LlmException("豆包识别失败 $status：${resp.header("X-Api-Message").orEmpty()}")
-                }
-                if (!resp.isSuccessful) throw LlmException("HTTP ${resp.code}：${text.take(120)}")
-                parseObj(text)?.obj("result")?.str("text").orEmpty()
+        // awaitUse：取消录音时立即中断上传，不必等请求自己结束
+        return Http.client.newCall(req).awaitUse { resp ->
+            val status = resp.header("X-Api-Status-Code")
+            val text = resp.body?.string().orEmpty()
+            if (status == "20000003") return@awaitUse ""
+            if (status != null && status != "20000000") {
+                throw LlmException("豆包识别失败 $status：${resp.header("X-Api-Message").orEmpty()}")
             }
+            if (!resp.isSuccessful) throw LlmException("HTTP ${resp.code}：${text.take(120)}")
+            parseObj(text)?.obj("result")?.str("text").orEmpty()
         }
     }
 
@@ -319,7 +319,7 @@ class XfyunIat(private val appId: String, private val apiKey: String, private va
     override suspend fun finish(): String {
         queue.trySend(ByteArray(0))
         return try {
-            withTimeout(10_000) { result.await() }
+            withTimeoutOrNull(10_000) { result.await() } ?: throw LlmException("讯飞识别超时")
         } finally {
             queue.close()
         }

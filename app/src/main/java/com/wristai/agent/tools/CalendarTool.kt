@@ -41,10 +41,11 @@ object CalendarTool : AgentTool {
             return@withContext ToolOutput("没有日历权限，请让用户在 设置 → Agent → 日程提醒 里授权", isError = true)
         }
         val start = runCatching {
-            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).parse(args.argStr("start"))!!.time
+            // 严格解析：2 月 30 日之类的无效日期不能被悄悄滚到下个月
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).apply { isLenient = false }.parse(args.argStr("start").trim())!!.time
         }.getOrElse { return@withContext ToolOutput("时间格式应为 yyyy-MM-dd HH:mm", isError = true) }
-        val duration = args.argStr("duration_minutes").toDoubleOrNull()?.toLong() ?: 30L
-        val before = args.argStr("minutes_before").toDoubleOrNull()?.toInt() ?: 0
+        val duration = (args.argStr("duration_minutes").toDoubleOrNull()?.toLong() ?: 30L).coerceIn(1L, 7L * 24 * 60)
+        val before = (args.argStr("minutes_before").toDoubleOrNull()?.toInt() ?: 0).coerceIn(0, 7 * 24 * 60)
         val calId = app.contentResolver.query(
             CalendarContract.Calendars.CONTENT_URI,
             arrayOf(CalendarContract.Calendars._ID),
@@ -65,14 +66,19 @@ object CalendarTool : AgentTool {
             },
         ) ?: return@withContext ToolOutput("写入日历失败", isError = true)
         val eventId = eventUri.lastPathSegment?.toLongOrNull()
-        if (eventId != null) {
-            app.contentResolver.insert(
-                CalendarContract.Reminders.CONTENT_URI,
-                ContentValues().apply {
-                    put(CalendarContract.Reminders.EVENT_ID, eventId)
-                    put(CalendarContract.Reminders.MINUTES, before)
-                    put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT)
-                },
+            ?: return@withContext ToolOutput("写入日历失败（没有拿到日程 id）", isError = true)
+        val reminder = app.contentResolver.insert(
+            CalendarContract.Reminders.CONTENT_URI,
+            ContentValues().apply {
+                put(CalendarContract.Reminders.EVENT_ID, eventId)
+                put(CalendarContract.Reminders.MINUTES, before)
+                put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT)
+            },
+        )
+        if (reminder == null) {
+            return@withContext ToolOutput(
+                "已添加日程「${args.argStr("title")}」，${args.argStr("start")}，但提醒没有设置成功，请让用户在日历里手动加提醒",
+                summary = "无提醒",
             )
         }
         ToolOutput("已添加日程「${args.argStr("title")}」，${args.argStr("start")}，提前 $before 分钟提醒", summary = args.argStr("start"))

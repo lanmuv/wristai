@@ -23,7 +23,7 @@ object GeminiAdapter : ProtocolAdapter {
         val p = req.provider
         val search = req.nativeSearch && Caps.nativeSearch(p)
         // Gemini 2.x 的 generateContent 不支持 googleSearch 与函数调用同时使用
-        val functions = if (search && !isGemini3(req.model)) emptyList() else req.tools
+        val functions = if (Caps.supportsFunctions(p.protocol, req.model, search)) req.tools else emptyList()
         val body = buildJsonObject {
             if (req.system.isNotBlank()) putJsonObject("systemInstruction") {
                 putJsonArray("parts") { addJsonObject { put("text", req.system) } }
@@ -94,6 +94,8 @@ object GeminiAdapter : ProtocolAdapter {
     override fun newParser(req: LlmRequest): StreamParser = Parser()
 
     private class Parser : StreamParser {
+        override var terminal = false
+            private set
         /** 回传用的 parts：思考摘要不回传；带签名的 part 原样保留 */
         private val parts = mutableListOf<JsonObject>()
         private val text = StringBuilder()
@@ -117,7 +119,7 @@ object GeminiAdapter : ProtocolAdapter {
                 usage = LlmEvent.Usage(u.int("promptTokenCount") ?: 0, (u.int("candidatesTokenCount") ?: 0) + (u.int("thoughtsTokenCount") ?: 0))
             }
             val cand = o.arr("candidates")?.objects()?.firstOrNull() ?: return out
-            cand.str("finishReason")?.let { stop = it }
+            cand.str("finishReason")?.let { stop = it; terminal = true }
             cand.obj("content")?.arr("parts")?.objects()?.forEach { part ->
                 val t = part.str("text")
                 val fc = part.obj("functionCall")
@@ -157,6 +159,8 @@ object GeminiAdapter : ProtocolAdapter {
         }
 
         override fun finish(): List<LlmEvent> {
+            if (!terminal) throw LlmException("连接提前结束，回答可能不完整", retryable = true)
+            checkFinish(stop, calls.isNotEmpty())
             flushText()
             val out = mutableListOf<LlmEvent>()
             out += calls

@@ -8,6 +8,7 @@ import androidx.core.content.FileProvider
 import com.wristai.BuildConfig
 import com.wristai.llm.Http
 import com.wristai.llm.LlmException
+import com.wristai.llm.awaitUse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -39,12 +40,21 @@ object Updater {
 
     fun hasUpdate(info: LatestInfo) = info.versionCode > BuildConfig.VERSION_CODE
 
+    /** 安装包大小上限：防止错误的清单 / 响应把手表存储写满 */
+    private const val MAX_APK_BYTES = 100L * 1024 * 1024
+    private val SHA256_HEX = Regex("^[0-9a-fA-F]{64}$")
+    private val APK_NAME = Regex("^[A-Za-z0-9._-]+\\.apk$")
+
     suspend fun download(ctx: Context, info: LatestInfo, onProgress: (Int) -> Unit): File = withContext(Dispatchers.IO) {
+        // 清单必须带合法的 SHA-256；没有校验值的安装包一律不装
+        if (!SHA256_HEX.matches(info.sha256)) throw LlmException("更新信息缺少校验值，暂不能更新")
+        if (!APK_NAME.matches(info.apk)) throw LlmException("更新信息里的安装包名无效")
+        if (info.size > MAX_APK_BYTES) throw LlmException("安装包过大")
         val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
-        val file = File(dir, info.apk.substringAfterLast('/'))
+        val file = File(dir, info.apk)
         val req = Request.Builder().url(BuildConfig.UPDATE_BASE + info.apk).build()
-        Http.client.newCall(req).execute().use { r ->
+        Http.client.newCall(req).awaitUse { r ->
             if (!r.isSuccessful) throw LlmException("下载失败 HTTP ${r.code}")
             val body = r.body ?: throw LlmException("下载失败")
             val total = body.contentLength().takeIf { it > 0 } ?: info.size
@@ -57,9 +67,10 @@ object Updater {
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
+                        read += n
+                        if (read > MAX_APK_BYTES) throw LlmException("安装包过大")
                         out.write(buf, 0, n)
                         md.update(buf, 0, n)
-                        read += n
                         if (total > 0) {
                             val pct = (read * 100 / total).toInt()
                             if (pct != last) {
@@ -71,10 +82,17 @@ object Updater {
                 }
             }
             val sha = md.digest().joinToString("") { "%02x".format(it) }
-            if (info.sha256.isNotBlank() && !sha.equals(info.sha256, ignoreCase = true)) {
+            if (!sha.equals(info.sha256, ignoreCase = true) || (info.size > 0 && file.length() != info.size)) {
                 file.delete()
                 throw LlmException("安装包校验失败，请重试")
             }
+        }
+        // 再确认是本应用、且确实是更新的版本（防止清单和安装包不一致，装了又提示更新的循环）
+        val pkg = ctx.packageManager.getPackageArchiveInfo(file.path, 0)
+        if (pkg == null || pkg.packageName != ctx.packageName || pkg.longVersionCode <= BuildConfig.VERSION_CODE ||
+            pkg.longVersionCode != info.versionCode.toLong()) {
+            file.delete()
+            throw LlmException("安装包与本应用不匹配")
         }
         file
     }
