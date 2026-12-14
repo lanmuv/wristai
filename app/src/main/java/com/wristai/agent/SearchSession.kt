@@ -39,8 +39,7 @@ internal class SearchSession(
     fun label(tools: List<AgentTool>): String? = when {
         client -> SearchClient.active(s)?.label
         !native -> null
-        deepSeek && !legacy && !s.model.equals("deepseek-v4-pro", true) &&
-            !(s.effort == com.wristai.data.settings.Effort.OFF && tools.isNotEmpty()) ->
+        deepSeek && AnthropicAdapter.useDeepSeekWebTools(provider, s.model, legacy, tools.isNotEmpty()) ->
             "DeepSeek 联网搜索，能自己打开网页、读取用户消息里的链接"
         else -> Caps.nativeSearchName(provider)
     }

@@ -2,6 +2,10 @@ package com.wristai.llm
 
 import com.wristai.data.settings.Effort
 import com.wristai.data.settings.Presets
+import com.wristai.agent.Prompts
+import com.wristai.agent.SearchSession
+import com.wristai.agent.ToolRegistry
+import com.wristai.data.settings.AppSettings
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertTrue
@@ -65,6 +69,59 @@ class LiveDeepSeekTest {
             ),
         )
         println("turn2: " + text(second).take(300))
+        assertTrue(text(second).isNotBlank())
+    }
+
+    /**
+     * 回归：和 App 一样带上客户端工具、先让模型调用「获取时间」，同一条回答后续轮次必须还能联网。
+     * 0.6.4 用 deepseek_web_search 时模型会说「工具列表里没有搜索工具」，只会用 fetch_url 硬抓。
+     */
+    @Test
+    fun searchStillWorksAfterClientToolCall() {
+        assumeTrue(key.isNotBlank())
+        val p = Presets.providerTemplates().first { it.id == "deepseek" }.copy(apiKey = key)
+        val s = AppSettings(providers = listOf(p), providerId = p.id, model = "deepseek-flash", effort = Effort.HIGH)
+        val tools = ToolRegistry.enabled(s, false)
+        val q = listOf(HistMsg("user", "先调用获取时间工具确认现在的准确时间，然后告诉我今天的科技新闻"))
+        val session = SearchSession(s, p, q)
+        val sys = Prompts.system(s, "", emptyList(), tools, session.label(tools))
+        repeat(2) { attempt ->
+            val turn = mutableListOf<TurnItem>()
+            var searched = false
+            for (round in 1..4) {
+                val ev = collect(LlmRequest(p, s.model, sys, q, turn.toList(), tools.map { it.spec() }, s.effort, nativeSearch = true, maxTokens = 4096))
+                searched = searched || ev.any { it is LlmEvent.SearchStarted || (it is LlmEvent.ServerStep && it.kind == "search") }
+                val calls = ev.filterIsInstance<LlmEvent.ToolCall>()
+                println("attempt $attempt round $round: calls=${calls.map { it.name }} searched=$searched")
+                if (calls.isEmpty()) break
+                turn += TurnItem.Assistant(ev.filterIsInstance<LlmEvent.Completed>().single().raw)
+                turn += TurnItem.ToolResults(calls.map { ToolResult(it.id, it.name, "2026年12月14日 星期一 10:45") })
+            }
+            assertTrue("第 ${attempt + 1} 次没有联网", searched)
+        }
+    }
+
+    /** 带客户端工具 + 思考开：上一轮的搜索块原样回传，下一轮接口接受且能正常回答 */
+    @Test
+    fun replayWithThinkingAndTools() {
+        assumeTrue(key.isNotBlank())
+        val p = Presets.providerTemplates().first { it.id == "deepseek" }.copy(apiKey = key)
+        val s = AppSettings(providers = listOf(p), providerId = p.id, model = "deepseek-flash", effort = Effort.HIGH)
+        val tools = ToolRegistry.enabled(s, false).map { it.spec() }
+        val q = HistMsg("user", "搜索一下英伟达最近一个交易日的收盘价，简短回答")
+        val first = collect(LlmRequest(p, s.model, "", listOf(q), tools = tools, effort = s.effort, nativeSearch = true))
+        val done = first.filterIsInstance<LlmEvent.Completed>().single()
+        val answer = text(first)
+        println("replay blocks: ${done.replay?.size}; turn1: ${answer.take(120)}")
+        assertTrue(done.replay != null)
+        val second = collect(
+            LlmRequest(
+                p, s.model, "",
+                listOf(q, HistMsg("assistant", answer, replay = done.replay, replayText = answer), HistMsg("user", "刚才搜索结果里第一条的网站标题是什么？不要再搜索")),
+                tools = tools, effort = s.effort, nativeSearch = true,
+            ),
+        )
+        println("turn2: " + text(second).take(200))
         assertTrue(text(second).isNotBlank())
     }
 }

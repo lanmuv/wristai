@@ -133,10 +133,17 @@ object AnthropicAdapter : ProtocolAdapter {
             .build()
     }
 
-    fun useDeepSeekWebTools(req: LlmRequest): Boolean =
-        req.provider.vendor == Vendor.DEEPSEEK && !req.legacyWeb &&
-            !req.model.equals("deepseek-v4-pro", ignoreCase = true) &&
-            !(req.effort == Effort.OFF && req.tools.isNotEmpty())
+    /**
+     * DeepSeek 新联网工具（deepseek_web_search / deepseek_read_url）只在没有客户端工具时用。
+     * 实测（2026-12）：和客户端工具同时提供时，模型一旦先调用客户端工具（如获取时间），
+     * 就认为「工具列表里没有搜索工具」，整条回答都不再联网，只会拿 fetch_url 去硬抓网页；
+     * 在提示词里点名工具也没用。旧版 web_search_20250305 以普通工具的形式出现，思考开关、
+     * 和客户端工具混用都稳定，结果还能原样回传给下一轮。v4-pro 不支持新工具（400）。
+     */
+    fun useDeepSeekWebTools(req: LlmRequest): Boolean = useDeepSeekWebTools(req.provider, req.model, req.legacyWeb, req.tools.isNotEmpty())
+
+    fun useDeepSeekWebTools(p: ProviderConfig, model: String, legacy: Boolean, clientTools: Boolean): Boolean =
+        p.vendor == Vendor.DEEPSEEK && !legacy && !clientTools && !model.equals("deepseek-v4-pro", ignoreCase = true)
 
     /** base 可以写到 /anthropic、/v1 或完整的 /v1/messages，都能拼对 */
     private fun messagesUrl(base: String): String {
