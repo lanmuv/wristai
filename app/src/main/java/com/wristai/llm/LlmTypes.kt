@@ -67,7 +67,8 @@ sealed interface LlmEvent {
         val result: String = "",
     ) : LlmEvent
     data class ToolCall(val id: String, val name: String, val args: String) : LlmEvent
-    data class Usage(val input: Int, val output: Int) : LlmEvent
+    /** input 含缓存命中的部分；cached 是其中命中缓存的 token 数 */
+    data class Usage(val input: Int, val output: Int, val cached: Int = 0) : LlmEvent
     /** 本次请求结束：raw 为协议原生的 assistant 内容，供工具循环回传 */
     data class Completed(
         val raw: JsonElement, val stopReason: String,

@@ -49,7 +49,9 @@ object Prompts {
     ): String = buildString {
         append(s.persona.prompt.trim()).append("\n\n")
         append(Presets.WATCH_RULES).append("\n\n")
-        append("当前时间：").append(SimpleDateFormat("yyyy年M月d日 EEEE HH:mm", Locale.CHINA).format(Date())).append("。\n")
+        // 系统提示词里只放日期（一天内不变，才能命中上下文缓存）；精确时间见 withTime
+        append("今天是").append(SimpleDateFormat("yyyy年M月d日 EEEE", Locale.CHINA).format(Date()))
+            .append("。用户每条消息末尾的「（发送于 …）」是系统附加的发送时间，最后一条的就是现在的时间；你的回答里不要加这种标注。\n")
         if (searchName != null) {
             append("你可以联网搜索（$searchName）。涉及新闻、价格、比分、版本号等时效性信息时先搜索再回答，回答末尾不需要罗列链接（界面会显示来源）。\n")
         }
@@ -70,6 +72,9 @@ object Prompts {
             append("\n【更早对话的摘要】\n").append(summary.trim()).append('\n')
         }
     }.trim()
+
+    /** 附在用户消息后的发送时间（按消息自己的时间戳，之后每轮都一样，不破坏上下文缓存） */
+    fun sentAt(createdAt: Long): String = "\n\n（发送于 " + SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(createdAt)) + "）"
 
     const val TITLE = "用不超过 12 个字概括下面这段对话的主题，作为会话标题。只输出标题本身，不要标点和引号。"
 

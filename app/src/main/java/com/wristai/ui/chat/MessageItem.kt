@@ -151,7 +151,10 @@ fun AssistantMessage(
                 )
                 if (s.ui.showUsage && (msg.inputTokens > 0 || msg.outputTokens > 0)) {
                     Spacer(Modifier.width(6.dp))
-                    Text("↑${tokens(msg.inputTokens)} ↓${tokens(msg.outputTokens)}", fontSize = 10.sp, color = WColors.textFaint)
+                    Text(
+                        usageLine(msg), fontSize = 10.sp, color = WColors.textFaint,
+                        modifier = Modifier.clickable { WristApp.instance.engine.notify(usageDetail(msg)) },
+                    )
                 }
             }
         }
@@ -186,4 +189,22 @@ internal fun tokens(n: Int): String = when {
     n >= 10_000 -> "%.0fk".format(n / 1000.0)
     n >= 1_000 -> "%.1fk".format(n / 1000.0)
     else -> n.toString()
+}
+
+/**
+ * 行内只显示最后一次请求的上下文占用（工具调用多轮时累计值会翻好几倍，看着像「上下文很大」），
+ * 以及整条回答的缓存命中率；点一下显示累计用量。旧消息没有记录这些字段时退回显示累计输入。
+ */
+internal fun usageLine(m: MessageEntity): String {
+    val ctx = if (m.contextTokens > 0) m.contextTokens else m.inputTokens
+    val hit = if (m.inputTokens > 0 && m.cachedTokens > 0) " 缓存${m.cachedTokens * 100 / m.inputTokens}%" else ""
+    return "↑${tokens(ctx)}$hit ↓${tokens(m.outputTokens)}"
+}
+
+internal fun usageDetail(m: MessageEntity): String = buildString {
+    if (m.requests > 1) append("${m.requests} 次请求 · ")
+    append("累计输入 ${tokens(m.inputTokens)}")
+    if (m.cachedTokens > 0) append("（缓存命中 ${tokens(m.cachedTokens)}）")
+    append(" · 输出 ${tokens(m.outputTokens)}")
+    if (m.contextTokens > 0) append(" · 最后一次上下文 ${tokens(m.contextTokens)}")
 }

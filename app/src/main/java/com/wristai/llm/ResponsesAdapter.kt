@@ -126,7 +126,7 @@ object ResponsesAdapter : ProtocolAdapter {
                 "response.completed", "response.incomplete" -> {
                     terminal = true
                     val r = o.obj("response")
-                    r?.obj("usage")?.let { u -> usage = LlmEvent.Usage(u.int("input_tokens") ?: 0, u.int("output_tokens") ?: 0) }
+                    r?.obj("usage")?.let { u -> usage = LlmEvent.Usage(u.int("input_tokens") ?: 0, u.int("output_tokens") ?: 0, u.obj("input_tokens_details")?.int("cached_tokens") ?: 0) }
                     if (type == "response.incomplete") {
                         val reason = r?.obj("incomplete_details")?.str("reason")
                         stop = if (reason == null || reason == "max_output_tokens" || reason == "length") "length" else "incomplete: $reason"

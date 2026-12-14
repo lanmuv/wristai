@@ -56,7 +56,7 @@ class StreamParsingTest {
             ),
         )
         val events = run(LlmRequest(provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC), "m", "", listOf(HistMsg("user", "hi"))))
-        assertEquals(LlmEvent.Usage(5000, 80), events.filterIsInstance<LlmEvent.Usage>().single())
+        assertEquals(LlmEvent.Usage(5000, 80, 2000), events.filterIsInstance<LlmEvent.Usage>().single())
     }
 
     @Test
@@ -169,7 +169,7 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}""",
         assertEquals("今天杭州晴，最高 18 度", srcs[2].cited)
         assertEquals("[1] 杭州天气预报\nhttps://t.com/hz\n晴", done.getValue("s1").result)
         assertEquals("今日杭州\nhttps://www.sina.cn/a", done.getValue("s2").result)
-        assertEquals(LlmEvent.Usage(10112, 522), events.filterIsInstance<LlmEvent.Usage>().single())
+        assertEquals(LlmEvent.Usage(10112, 522, 3840), events.filterIsInstance<LlmEvent.Usage>().single())
 
         // 回传：DeepSeek 新联网块原样带上
         val raw = (events.last() as LlmEvent.Completed).raw as JsonArray

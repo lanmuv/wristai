@@ -74,7 +74,7 @@ data class UserExcerpt(val id: Long, val content: String)
 private const val TOOL_COLUMNS = "CASE WHEN length(CAST(steps AS BLOB)) <= 1048576 THEN steps ELSE '' END AS steps, " +
     "CASE WHEN length(CAST(sources AS BLOB)) <= 393216 THEN sources ELSE '' END AS sources"
 private const val DISPLAY_COLUMNS = "id, sessionId, role, content, reasoningMs, status, error, model, " +
-    "inputTokens, outputTokens, createdAt, durationMs, '' AS steps, '' AS sources"
+    "inputTokens, outputTokens, createdAt, durationMs, cachedTokens, contextTokens, requests, '' AS steps, '' AS sources"
 private const val HISTORY_FILTER = "sessionId = :sid AND id > :upTo AND status IN (0,3) AND content != ''"
 
 @Dao

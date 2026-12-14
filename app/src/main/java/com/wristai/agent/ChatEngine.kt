@@ -391,30 +391,38 @@ class ChatEngine(private val app: WristApp) {
             Protocol.OPENAI_RESPONSES -> provider.vendor == Vendor.DEEPSEEK
             else -> false
         }
-        val msgs = db.messages().recent(sid, session.summarizedUpTo, s.agent.historyLimit.coerceAtLeast(2), reasoning)
+        // 上下文缓存是按前缀匹配的：历史里任何一处和上一轮不同，之后的部分就全部重新计费。
+        // 所以历史窗口按整块滑动（不是每轮丢一条），每条回答的工具记录也固定上限、不随后面的消息变化。
+        val ids = db.messages().historyIds(sid, session.summarizedUpTo)
+        val limit = s.agent.historyLimit.coerceAtLeast(2)
+        val drop = if (ids.size <= limit) 0 else (ids.size - limit + WINDOW_STEP - 1) / WINDOW_STEP * WINDOW_STEP
+        val msgs = db.messages().recent(sid, session.summarizedUpTo, (ids.size - drop).coerceAtLeast(2), reasoning)
             .asReversed().filter { it.content.isNotBlank() }.dropWhile { it.role != "user" }
-        val answers = msgs.asReversed().filter { it.role == "assistant" }
-        val history = HashMap<Long, HistMsg>()
+        val answers = msgs.filter { it.role == "assistant" }
         val scope = replayScope(provider, s.model)
-        var budget = (s.agent.compressAt / 2).coerceAtLeast(TOOL_LOG_MIN_BUDGET)
-        // 按时间倒序分批查工具大字段，预算耗尽后不再读。原生块仅回传最近一条回答。
-        for (batch in answers.chunked(6)) {
-            if (budget <= 0) break
+        val history = HashMap<Long, HistMsg>()
+        for (batch in answers.chunked(8)) {
             val rows = db.messages().tools(batch.map { it.id }).associateBy { it.id }
             for (m in batch) {
-                if (budget <= 0) break
                 val row = rows[m.id] ?: continue
-                val h = StoredTools.decode(row.steps, row.sources).history(
-                    m.content, m.reasoning, if (budget >= TOOL_LOG_MIN_ITEM) budget else 0,
-                    scope.takeIf { m.id == answers.first().id && m.model == s.model },
+                history[m.id] = StoredTools.decode(row.steps, row.sources).history(
+                    m.content, m.reasoning, TOOL_LOG_PER_ANSWER, scope.takeIf { m.model == s.model },
                 )
-                val cost = h.text.length - m.content.length + (h.replay?.toString()?.toByteArray()?.size ?: 0)
-                if (cost > budget) continue
-                budget -= cost
-                history[m.id] = h
             }
         }
-        return msgs.map { history[it.id] ?: HistMsg(it.role, it.content, it.reasoning) }
+        // 关掉自动压缩时的兜底：工具记录总量过大就从最早的回答起成批去掉（成批，避免每轮都改动前缀）
+        val cap = s.agent.compressAt.coerceAtLeast(TOOL_LOG_MIN_BUDGET * 4)
+        val contentLen = msgs.associate { it.id to it.content.length }
+        fun extra(id: Long) = history[id]?.let { h -> h.text.length - (contentLen[id] ?: 0) + (h.replay?.toString()?.length ?: 0) } ?: 0
+        var total = answers.sumOf { extra(it.id) }
+        for (batch in answers.chunked(8)) {
+            if (total <= cap) break
+            batch.forEach { total -= extra(it.id); history.remove(it.id) }
+        }
+        // 用户消息带上各自固定的发送时间（精确时间不放系统提示词：那样每分钟都变，整段缓存全部失效）
+        return msgs.map { m ->
+            history[m.id] ?: HistMsg(m.role, if (m.role == "user") m.content + Prompts.sentAt(m.createdAt) else m.content, m.reasoning)
+        }
     }
 
     /** 一次模型请求；在还没收到任何内容前遇到可重试错误时自动重试两次 */
@@ -442,6 +450,7 @@ class ChatEngine(private val app: WristApp) {
         // 用量按「这次请求」取最大值：有的服务每个分片都带累计用量，直接相加会重复计算
         var usageIn = 0
         var usageOut = 0
+        var usageCached = 0
         acc.phase = if (req.effort == Effort.OFF) "生成中…" else "思考中…"
         acc.publish(force = true)
         LlmClient.stream(req).collect { ev ->
@@ -457,11 +466,12 @@ class ChatEngine(private val app: WristApp) {
                 is LlmEvent.Usage -> {
                     usageIn = maxOf(usageIn, ev.input)
                     usageOut = maxOf(usageOut, ev.output)
+                    usageCached = maxOf(usageCached, ev.cached)
                 }
                 is LlmEvent.Completed -> result = ev
             }
         }
-        acc.addUsage(usageIn, usageOut)
+        acc.addUsage(usageIn, usageOut, usageCached)
         acc.publish(force = true)
         return result ?: throw LlmException("回答未正常结束")
     }
@@ -698,6 +708,9 @@ class ChatEngine(private val app: WristApp) {
         private var segStart = 0
         private var inTokens = 0
         private var outTokens = 0
+        private var cachedTokens = 0
+        private var contextTokens = 0
+        private var requests = 0
         var phase = ""
         private var lastPublish = 0L
         private var lastSave = SystemClock.elapsedRealtime()
@@ -855,9 +868,13 @@ class ChatEngine(private val app: WristApp) {
             publish(force = true)
         }
 
-        fun addUsage(i: Int, o: Int) {
+        /** 每次请求都按完整上下文计费，所以累计值相加；另记最后一次请求的上下文大小（≈ 当前上下文占用） */
+        fun addUsage(i: Int, o: Int, cached: Int) {
             inTokens += i
             outTokens += o
+            cachedTokens += cached
+            if (i > 0) contextTokens = i
+            requests++
         }
 
         fun publish(force: Boolean = false) {
@@ -906,7 +923,7 @@ class ChatEngine(private val app: WristApp) {
                 sessionId = sid,
                 role = "assistant",
                 // 模型偶尔会模仿历史里附加的工具记录格式，落库前去掉
-                content = contentText().replace(TOOL_LOG_ECHO, ""),
+                content = contentText().replace(TOOL_LOG_ECHO, "").replace(SENT_AT_ECHO, ""),
                 reasoning = reasoningText(),
                 reasoningMs = thinkMs + curThink,
                 steps = StoredTools.encodeSteps(steps, if (final) replay else null, replayScope),
@@ -915,6 +932,9 @@ class ChatEngine(private val app: WristApp) {
                 error = error,
                 model = model,
                 inputTokens = inTokens,
+                cachedTokens = cachedTokens,
+                contextTokens = contextTokens,
+                requests = requests,
                 outputTokens = outTokens,
                 durationMs = now - startedAt,
             )
@@ -933,7 +953,12 @@ class ChatEngine(private val app: WristApp) {
         const val CITED_KEEP = 3000
         /** 历史工具记录的总预算下限（字），以及预算剩多少以下就只列调用不带结果 */
         const val TOOL_LOG_MIN_BUDGET = 16_000
-        const val TOOL_LOG_MIN_ITEM = 1500
+        /** 每条回答回传的工具记录上限（字）：固定值，保证同一条回答每轮发出去的内容一样，缓存才能命中 */
+        const val TOOL_LOG_PER_ANSWER = 12_000
+        /** 历史超过条数上限时，每次整块丢掉这么多条（而不是每轮丢一条，那样每轮都整段缓存失效） */
+        const val WINDOW_STEP = 40
+        /** 模型偶尔模仿用户消息末尾附加的发送时间 */
+        private val SENT_AT_ECHO = Regex("\\s*（发送于 [^）\\n]{1,20}）\\s*$")
         private val TOOL_LOG_ECHO = Regex("^\\s*<tool_log>[\\s\\S]*?</tool_log>\\s*")
     }
 }

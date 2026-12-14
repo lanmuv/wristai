@@ -64,6 +64,12 @@ data class MessageEntity(
     val createdAt: Long = System.currentTimeMillis(),
     /** 整条回答的总耗时（毫秒，含思考、工具和输出）；0 表示旧版本没记录 */
     @ColumnInfo(defaultValue = "0") val durationMs: Long = 0,
+    /** inputTokens 里命中上下文缓存的部分（各次请求累计） */
+    @ColumnInfo(defaultValue = "0") val cachedTokens: Int = 0,
+    /** 最后一次请求的输入量，约等于这条回答结束时的上下文占用 */
+    @ColumnInfo(defaultValue = "0") val contextTokens: Int = 0,
+    /** 这条回答一共发了几次模型请求（工具调用每轮一次） */
+    @ColumnInfo(defaultValue = "0") val requests: Int = 0,
 )
 
 @Immutable

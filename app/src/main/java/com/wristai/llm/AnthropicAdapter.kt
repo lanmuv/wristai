@@ -37,9 +37,16 @@ object AnthropicAdapter : ProtocolAdapter {
             put("model", req.model)
             put("max_tokens", req.maxTokens + budget)
             put("stream", true)
-            if (req.system.isNotBlank()) put("system", req.system)
+            // Claude 的上下文缓存要显式打断点（DeepSeek 自动按前缀缓存，不需要）：
+            // 系统提示词一个，历史末尾一个；同一条回答的多轮工具调用和下一条消息都能读到缓存
+            val claudeCache = v == Vendor.ANTHROPIC
+            if (req.system.isNotBlank()) {
+                if (claudeCache) putJsonArray("system") {
+                    addJsonObject { put("type", "text"); put("text", req.system); putJsonObject("cache_control") { put("type", "ephemeral") } }
+                } else put("system", req.system)
+            }
             putJsonArray("messages") {
-                req.history.forEach { m ->
+                req.history.forEachIndexed { i, m ->
                     addJsonObject {
                         put("role", m.role)
                         val replay = m.replay
@@ -47,6 +54,10 @@ object AnthropicAdapter : ProtocolAdapter {
                             putJsonArray("content") {
                                 replay.forEach { add(it) }
                                 addJsonObject { put("type", "text"); put("text", m.replayText) }
+                            }
+                        } else if (claudeCache && i == req.history.lastIndex) {
+                            putJsonArray("content") {
+                                addJsonObject { put("type", "text"); put("text", m.text); putJsonObject("cache_control") { put("type", "ephemeral") } }
                             }
                         } else put("content", m.text)
                     }
@@ -204,6 +215,7 @@ object AnthropicAdapter : ProtocolAdapter {
         private val calls = mutableListOf<LlmEvent.ToolCall>()
         private var inputTokens = 0
         private var outputTokens = 0
+        private var cachedTokens = 0
         private var stop = "end_turn"
         private var searchErrors = 0
         private var searchSucceeded = false
@@ -326,6 +338,7 @@ object AnthropicAdapter : ProtocolAdapter {
         private fun takeUsage(u: JsonObject) {
             val input = (u.int("input_tokens") ?: 0) + (u.int("cache_read_input_tokens") ?: 0) + (u.int("cache_creation_input_tokens") ?: 0)
             inputTokens = maxOf(inputTokens, input)
+            u.int("cache_read_input_tokens")?.let { cachedTokens = maxOf(cachedTokens, it) }
             u.int("output_tokens")?.let { outputTokens = maxOf(outputTokens, it) }
         }
 
@@ -403,7 +416,7 @@ object AnthropicAdapter : ProtocolAdapter {
             checkFinish(stop, calls.isNotEmpty())
             val out = mutableListOf<LlmEvent>()
             out += calls
-            if (inputTokens > 0 || outputTokens > 0) out += LlmEvent.Usage(inputTokens, outputTokens)
+            if (inputTokens > 0 || outputTokens > 0) out += LlmEvent.Usage(inputTokens, outputTokens, cachedTokens)
             out += LlmEvent.Completed(
                 rawContent(), if (calls.isNotEmpty()) "tool_use" else stop,
                 replayBlocks(), searchFailed = searchErrors > 0 && !searchSucceeded,

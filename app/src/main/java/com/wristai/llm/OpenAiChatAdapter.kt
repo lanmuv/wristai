@@ -167,7 +167,9 @@ object OpenAiChatAdapter : ProtocolAdapter {
             o.obj("usage")?.let { u ->
                 val i = u.int("prompt_tokens") ?: 0
                 val c = u.int("completion_tokens") ?: 0
-                if (i > 0 || c > 0) out += LlmEvent.Usage(i, c)
+                // OpenAI / 通义 / 智谱 / Kimi：prompt_tokens_details.cached_tokens；DeepSeek：prompt_cache_hit_tokens
+                val hit = u.obj("prompt_tokens_details")?.int("cached_tokens") ?: u.int("prompt_cache_hit_tokens") ?: u.int("cached_tokens") ?: 0
+                if (i > 0 || c > 0) out += LlmEvent.Usage(i, c, hit)
             }
             val choice = o.arr("choices")?.objects()?.firstOrNull() ?: return out
             choice.str("finish_reason")?.let { finish = it }

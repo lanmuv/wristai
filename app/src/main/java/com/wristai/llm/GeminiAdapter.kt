@@ -116,7 +116,10 @@ object GeminiAdapter : ProtocolAdapter {
             o.obj("error")?.let { throw LlmException(it.str("message") ?: it.toString()) }
             val out = mutableListOf<LlmEvent>()
             o.obj("usageMetadata")?.let { u ->
-                usage = LlmEvent.Usage(u.int("promptTokenCount") ?: 0, (u.int("candidatesTokenCount") ?: 0) + (u.int("thoughtsTokenCount") ?: 0))
+                usage = LlmEvent.Usage(
+                    u.int("promptTokenCount") ?: 0, (u.int("candidatesTokenCount") ?: 0) + (u.int("thoughtsTokenCount") ?: 0),
+                    u.int("cachedContentTokenCount") ?: 0,
+                )
             }
             val cand = o.arr("candidates")?.objects()?.firstOrNull() ?: return out
             cand.str("finishReason")?.let { stop = it; terminal = true }

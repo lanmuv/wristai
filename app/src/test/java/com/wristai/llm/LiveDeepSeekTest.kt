@@ -124,4 +124,27 @@ class LiveDeepSeekTest {
         println("turn2: " + text(second).take(200))
         assertTrue(text(second).isNotBlank())
     }
+
+    /** 连续两条消息：第二条请求的前缀（系统提示词 + 历史）应当基本都命中缓存 */
+    @Test
+    fun consecutiveTurnsHitContextCache() {
+        assumeTrue(key.isNotBlank())
+        val p = Presets.providerTemplates().first { it.id == "deepseek" }.copy(apiKey = key)
+        val s = AppSettings(providers = listOf(p), providerId = p.id, model = "deepseek-flash", effort = Effort.OFF)
+        val tools = ToolRegistry.enabled(s, false)
+        val long = "（资料）" + (1..400).joinToString("；") { "第${it}条背景资料，内容编号$it" }
+        val t0 = 1_765_000_000_000L
+        val q1 = HistMsg("user", long + "\n请用一句话回答：1+1 等于几？" + Prompts.sentAt(t0))
+        fun usage(history: List<HistMsg>): LlmEvent.Usage {
+            // 每次都重新生成系统提示词，和 App 一样；隔了几秒也必须一模一样
+            val sys = Prompts.system(s, "", emptyList(), tools, "DeepSeek 联网搜索")
+            return collect(LlmRequest(p, s.model, sys, history, tools = tools.map { it.spec() }, effort = s.effort, maxTokens = 64))
+                .filterIsInstance<LlmEvent.Usage>().last()
+        }
+        val u1 = usage(listOf(q1))
+        Thread.sleep(3000)
+        val u2 = usage(listOf(q1, HistMsg("assistant", "等于 2。"), HistMsg("user", "那 2+2 呢？" + Prompts.sentAt(t0 + 90_000))))
+        println("turn1 $u1  turn2 $u2")
+        assertTrue("第二条只命中了 ${u2.cached}/${u2.input}", u2.cached >= u1.input * 8 / 10)
+    }
 }
