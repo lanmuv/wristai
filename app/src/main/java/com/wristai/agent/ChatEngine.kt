@@ -7,12 +7,15 @@ import androidx.room.withTransaction
 import com.wristai.WristApp
 import com.wristai.data.db.MessageEntity
 import com.wristai.data.db.MsgStatus
+import com.wristai.data.db.ReplayEntity
 import com.wristai.data.db.SessionEntity
 import com.wristai.data.settings.AppSettings
 import com.wristai.data.settings.Effort
 import com.wristai.data.settings.Protocol
 import com.wristai.data.settings.ProviderConfig
 import com.wristai.data.settings.Vendor
+import com.wristai.llm.AnthropicAdapter
+import com.wristai.llm.Caps
 import com.wristai.llm.HistMsg
 import com.wristai.llm.Http
 import com.wristai.llm.LlmClient
@@ -27,6 +30,7 @@ import com.wristai.search.SearchClient
 import com.wristai.service.WorkService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,6 +50,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 
 /** 正在生成中的回答（只在内存里，完成后落库） */
 @Immutable
@@ -74,7 +79,13 @@ class AskRequest(
 class ChatEngine(private val app: WristApp) {
     private val db = app.db
     private val settings get() = app.settings
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /** 改名、删除、分支等操作直接 launch：数据库异常（存储已满、文件损坏）只提示，不能让整个应用崩溃 */
+    val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, e ->
+            Log.e(TAG, "操作失败", e)
+            notify("操作失败：${e.message ?: e.javaClass.simpleName}")
+        },
+    )
 
     /** 当前打开的会话；0 表示还没发过消息的新对话 */
     private val _sessionId = MutableStateFlow(0L)
@@ -113,6 +124,7 @@ class ChatEngine(private val app: WristApp) {
     init {
         scope.launch {
             db.messages().markInterrupted()
+            db.replays().deleteBefore(System.currentTimeMillis() - REPLAY_KEEP_MS)
             // 每次打开默认是新对话；历史会话在右滑的会话列表里
         }
     }
@@ -160,7 +172,11 @@ class ChatEngine(private val app: WristApp) {
 
     fun send(text: String) {
         val t = text.trim()
-        if (t.isEmpty() || _busy.value) return
+        if (t.isEmpty()) return
+        if (_busy.value) {
+            notify("正在回答，先点停止再发送")
+            return
+        }
         val original = _sessionId.value
         start {
             val sid = db.withTransaction {
@@ -220,11 +236,20 @@ class ChatEngine(private val app: WristApp) {
     fun branchFrom(msgId: Long) = scope.launch {
         val m = db.messages().get(msgId) ?: return@launch
         val src = db.sessions().get(m.sessionId) ?: return@launch
-        val newId = db.sessions().insert(SessionEntity(title = "${src.title}（分支）".take(40)))
-        db.messages().insertAll(
-            db.messages().list(m.sessionId).filter { it.id <= msgId && it.status != MsgStatus.STREAMING }
-                .map { it.copy(id = 0, sessionId = newId) },
-        )
+        val newId = db.withTransaction {
+            val id = db.sessions().insert(SessionEntity(title = "${src.title}（分支）".take(40)))
+            // 在数据库内部复制：整个会话的工具记录可能有几十 MB，不能全部读进内存
+            db.messages().copyTo(m.sessionId, id, msgId)
+            for (old in db.replays().idsUpTo(m.sessionId, msgId)) {
+                db.messages().nthId(id, db.messages().countUpTo(m.sessionId, old) - 1)?.let { db.replays().copy(old, it) }
+            }
+            // 摘要一起带过去，否则新会话第一次提问就得把整段历史重新压缩一遍
+            if (src.summary.isNotBlank() && src.summarizedUpTo <= msgId) {
+                val covered = db.messages().countUpTo(m.sessionId, src.summarizedUpTo)
+                if (covered > 0) db.messages().nthId(id, covered - 1)?.let { db.sessions().setSummary(id, src.summary, it) }
+            }
+            id
+        }
         openSession(newId)
         notify("已创建分支会话")
     }
@@ -283,9 +308,10 @@ class ChatEngine(private val app: WristApp) {
                 MessageEntity(sessionId = sid, role = "assistant", content = "", status = MsgStatus.STREAMING, model = s.model),
             )
         }
-        val acc = Accumulator(sid, asstId, myGen, s.model, provider?.let { replayScope(it, s.model) })
+        val acc = Accumulator(sid, asstId, myGen, s.model)
         var held = false
         var finalMsg: MessageEntity? = null
+        var replay: ReplayEntity? = null
         try {
             currentCoroutineContext().ensureActive()
             tasks.publish(myGen) { _live.value = LiveState(sid, asstId, phase = "连接中…") }
@@ -303,10 +329,10 @@ class ChatEngine(private val app: WristApp) {
             val session = db.sessions().get(sid) ?: throw LlmException("会话已被删除")
             val history = buildHistory(sid, session, s, provider)
             val search = SearchSession(s, provider, history)
-            val hasToolLog = history.any { it.role == "assistant" && it.text.startsWith(ToolLog.OPEN) }
-            val memories = db.memories().all()
             val turn = mutableListOf<TurnItem>()
             val rounds = ToolRounds(s.agent.maxToolRounds)
+            // Claude 的思考块和 system、tools、之前的消息绑定，改了就返回 400：最后一轮保持原样，用 tool_choice 禁用工具
+            val frozenPrefix = provider.vendor == Vendor.ANTHROPIC && provider.protocol == Protocol.ANTHROPIC
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val last = rounds.finalRequest
@@ -314,14 +340,16 @@ class ChatEngine(private val app: WristApp) {
                 val calls = mutableListOf<LlmEvent.ToolCall>()
                 val result = search.request(
                     make = {
-                        val tools = if (last) emptyList() else search.tools()
-                        val name = if (last) null else search.label(tools)
-                        val system = Prompts.system(s, session.summary, memories, tools, name, hasToolLog) +
-                            if (last) "\n工具轮数已用完，请根据已有结果直接给出最终回答。" else search.instruction()
+                        val strip = last && !frozenPrefix
+                        val tools = if (strip) emptyList() else search.tools()
+                        val name = if (strip) null else search.label(tools)
+                        val system = Prompts.system(s, session.summary, tools, name) +
+                            if (strip) "\n" + Prompts.FINAL_ROUND else search.instruction()
                         LlmRequest(
                             provider = provider, model = s.model, system = system, history = history,
                             turn = turn.toList(), tools = tools.map { it.spec() }, effort = s.effort,
-                            nativeSearch = search.native && !last, maxTokens = s.agent.maxOutputTokens,
+                            nativeSearch = search.native && !strip, maxTokens = s.agent.maxOutputTokens,
+                            finalNote = if (last && frozenPrefix) Prompts.FINAL_ROUND else "",
                         )
                     },
                     retry = { note ->
@@ -333,8 +361,11 @@ class ChatEngine(private val app: WristApp) {
                         streamWithRetry(req, acc, calls)
                     },
                 )
-                acc.keepReplay(result.replay)
-                if (!rounds.continueTurn(calls.isNotEmpty(), result.stopReason)) break
+                if (!rounds.continueTurn(calls.isNotEmpty(), result.stopReason)) {
+                    val scope = replayScope(provider, s.model)
+                    if (scope != null && !search.failedOver) replay = acc.replayOf(turn, result.raw, scope)
+                    break
+                }
                 turn += TurnItem.Assistant(result.raw)
                 if (calls.isEmpty()) continue // pause_turn 也消耗一轮，原样续上
                 val ctx = ToolContext(app, s, db.memories(), search.client) { q, opts -> askUser(sid, myGen, q, opts) }
@@ -348,6 +379,7 @@ class ChatEngine(private val app: WristApp) {
                 acc.phase = "思考中…"
                 acc.publish(force = true)
             }
+            if (search.replayRejected) db.replays().deleteUpTo(sid, asstId)
             if (acc.content.isBlank()) throw LlmException("模型没有返回内容")
             finalMsg = acc.toEntity(MsgStatus.DONE)
         } catch (e: CancellationException) {
@@ -363,7 +395,11 @@ class ChatEngine(private val app: WristApp) {
         } finally {
             try {
                 withContext(NonCancellable) {
-                    finalMsg?.let { db.messages().update(it) }
+                    finalMsg?.let { m ->
+                        db.messages().update(m)
+                        // 只有完整结束的回答才能原样回传；存不下也不影响回答本身，下次改用明文记录
+                        if (m.status == MsgStatus.DONE) replay?.let { r -> runCatching { db.replays().put(r) }.onFailure { Log.w(TAG, "原始消息没有保存", it) } }
+                    }
                     db.sessions().touch(sid)
                 }
             } catch (e: Exception) {
@@ -395,33 +431,50 @@ class ChatEngine(private val app: WristApp) {
         // 所以历史窗口按整块滑动（不是每轮丢一条），每条回答的工具记录也固定上限、不随后面的消息变化。
         val ids = db.messages().historyIds(sid, session.summarizedUpTo)
         val limit = s.agent.historyLimit.coerceAtLeast(2)
-        val drop = if (ids.size <= limit) 0 else (ids.size - limit + WINDOW_STEP - 1) / WINDOW_STEP * WINDOW_STEP
-        val msgs = db.messages().recent(sid, session.summarizedUpTo, (ids.size - drop).coerceAtLeast(2), reasoning)
+        val keep = ids.size - historyDrop(ids.size, limit)
+        val msgs = db.messages().recent(sid, session.summarizedUpTo, keep.coerceAtLeast(2), reasoning)
             .asReversed().filter { it.content.isNotBlank() }.dropWhile { it.role != "user" }
         val answers = msgs.filter { it.role == "assistant" }
-        val scope = replayScope(provider, s.model)
         val history = HashMap<Long, HistMsg>()
+        // 当时的原始消息逐字回传，和服务端缓存的前缀完全一致；放不下的改用下面的明文记录
+        replayScope(provider, s.model)?.let { scope ->
+            val ids = answers.mapTo(HashSet()) { it.id }
+            val saved = db.replays().sizes(sid, scope).filter { it.messageId in ids }
+            val drop = replayDrop(saved.map { it.bytes }, replayBudget(s.agent.compressAt))
+            // 真的删掉，下一轮才不会又放回来、让前缀来回变
+            if (drop > 0) db.replays().deleteUpTo(sid, saved[drop - 1].messageId)
+            val text = answers.associateBy { it.id }
+            for (r in saved.drop(drop)) {
+                val data = db.replays().data(r.messageId)?.let { runCatching { Http.json.parseToJsonElement(it) as JsonArray }.getOrNull() } ?: continue
+                val m = text.getValue(r.messageId)
+                history[m.id] = HistMsg("assistant", m.content, m.reasoning, data)
+            }
+        }
+        val replayed = history.keys.toSet()
         for (batch in answers.chunked(8)) {
             val rows = db.messages().tools(batch.map { it.id }).associateBy { it.id }
             for (m in batch) {
                 val row = rows[m.id] ?: continue
                 history[m.id] = StoredTools.decode(row.steps, row.sources).history(
-                    m.content, m.reasoning, TOOL_LOG_PER_ANSWER, scope.takeIf { m.model == s.model },
-                )
+                    m.content, m.reasoning, TOOL_LOG_PER_ANSWER,
+                ).copy(replay = history[m.id]?.replay)
             }
         }
         // 关掉自动压缩时的兜底：工具记录总量过大就从最早的回答起成批去掉（成批，避免每轮都改动前缀）
         val cap = s.agent.compressAt.coerceAtLeast(TOOL_LOG_MIN_BUDGET * 4)
         val contentLen = msgs.associate { it.id to it.content.length }
-        fun extra(id: Long) = history[id]?.let { h -> h.text.length - (contentLen[id] ?: 0) + (h.replay?.toString()?.length ?: 0) } ?: 0
+        fun extra(id: Long) = if (id in replayed) 0 else history[id]?.let { h -> h.text.length - (contentLen[id] ?: 0) } ?: 0
         var total = answers.sumOf { extra(it.id) }
         for (batch in answers.chunked(8)) {
             if (total <= cap) break
-            batch.forEach { total -= extra(it.id); history.remove(it.id) }
+            batch.filter { it.id !in replayed }.forEach { total -= extra(it.id); history.remove(it.id) }
         }
-        // 用户消息带上各自固定的发送时间（精确时间不放系统提示词：那样每分钟都变，整段缓存全部失效）
+        // 发送时间和长期记忆跟着各自的用户消息走，内容和位置都固定
+        val users = msgs.filter { it.role == "user" }
+        val notes = Prompts.memoryNotes(users.map { it.createdAt }, if (s.agent.memory) db.memories().all() else emptyList())
+        val noteOf = users.indices.associate { users[it].id to notes[it] }
         return msgs.map { m ->
-            history[m.id] ?: HistMsg(m.role, if (m.role == "user") m.content + Prompts.sentAt(m.createdAt) else m.content, m.reasoning)
+            history[m.id] ?: HistMsg(m.role, if (m.role == "user") noteOf[m.id].orEmpty() + m.content + Prompts.sentAt(m.createdAt) else m.content, m.reasoning)
         }
     }
 
@@ -623,18 +676,18 @@ class ChatEngine(private val app: WristApp) {
     private suspend fun aux(
         p: ProviderConfig, model: String, instruction: String, content: String, maxTokens: Int, allowTruncated: Boolean = false,
     ): String {
-        val fastOff = p.vendor in setOf(Vendor.DEEPSEEK, Vendor.QWEN, Vendor.GLM, Vendor.SILICONFLOW, Vendor.DOUBAO, Vendor.KIMI)
-        return LlmClient.complete(
-            LlmRequest(
-                provider = p,
-                model = model,
-                system = instruction,
-                history = listOf(HistMsg("user", content)),
-                effort = if (fastOff) Effort.OFF else Effort.DEFAULT,
-                maxTokens = maxTokens,
-            ),
-            allowTruncated,
+        fun request(effort: Effort, tokens: Int) = LlmRequest(
+            provider = p, model = model, system = instruction, history = listOf(HistMsg("user", content)),
+            effort = effort, maxTokens = tokens,
         )
+        val effort = Caps.auxEffort(p.vendor)
+        return try {
+            LlmClient.complete(request(effort, maxTokens + Caps.auxHeadroom(p.vendor)), allowTruncated)
+        } catch (e: LlmException) {
+            // 有的模型不认思考参数（或不允许关闭思考）：去掉参数再试一次
+            if (e.httpCode != 400 || effort == Effort.DEFAULT) throw e
+            LlmClient.complete(request(Effort.DEFAULT, maxTokens + Caps.AUX_THINKING), allowTruncated)
+        }
     }
 
     /** 估算 token：中文约 1 字 1 token，英文约 4 字符 1 token，这里统一按 0.75 粗算 */
@@ -643,8 +696,11 @@ class ChatEngine(private val app: WristApp) {
     private suspend fun compress(sid: Long, s: AppSettings, generation: Long, force: Boolean): Boolean {
         val session = db.sessions().get(sid) ?: return false
         val upTo = session.summarizedUpTo
-        // 常规路径只返回一个整数，不解码整段历史的工具数据。序列化长度作为保守估计。
-        if (!force && estimateTokens(session.summary) + db.messages().contextChars(sid, upTo) * 0.75 < s.agent.compressAt) return false
+        // 常规路径只返回一个整数，不解码整段历史的工具数据。工具记录按实际回传的上限计：
+        // 库里存着几十万字的网页全文，但每条回答最多只带 TOOL_LOG_PER_ANSWER 字，按全文算会过早压缩、白丢上下文
+        if (!force && estimateTokens(session.summary) +
+            db.messages().contextChars(sid, upTo, TOOL_LOG_PER_ANSWER) * 0.75 < s.agent.compressAt
+        ) return false
         val all = db.messages().recent(sid, upTo, -1, false).asReversed()
         val msgs = all.filter { it.content.isNotBlank() }
         val end = compressionEnd(msgs, s.agent.keepRecent)
@@ -685,6 +741,7 @@ class ChatEngine(private val app: WristApp) {
                 db.messages().historyIds(sid, upTo) != all.map { it.id }
             ) return@withTransaction false
             db.sessions().setSummary(sid, summary, old.last().id)
+            db.replays().deleteUpTo(sid, old.last().id)
             true
         }
     }
@@ -694,7 +751,6 @@ class ChatEngine(private val app: WristApp) {
     /** 累积一次回答的全部内容，按节流频率推送到 live，并定期落库防止进程被杀丢失 */
     private inner class Accumulator(
         private val sid: Long, private val msgId: Long, private val generation: Long, private val model: String,
-        private val replayScope: String?,
     ) {
         val content = StringBuilder()
         val reasoning = StringBuilder()
@@ -717,13 +773,14 @@ class ChatEngine(private val app: WristApp) {
         /** 开始生成的时刻，用于记录整条回答的总耗时 */
         private val startedAt = SystemClock.elapsedRealtime()
 
-        private var replay: JsonArray? = null
         private var lastContent = ""
         private var lastReasoning = ""
 
-        fun keepReplay(blocks: JsonArray?) {
-            if (blocks == null || replayScope == null) return
-            if (blocks.toString().toByteArray().size <= StoredTools.MAX_REPLAY_BYTES) replay = blocks
+        fun replayOf(turn: List<TurnItem>, last: JsonElement, scope: String): ReplayEntity? {
+            val log = ToolLog.build(steps, sources.values.toList(), TOOL_LOG_PER_ANSWER)
+            val data = AnthropicAdapter.replayMessages(turn, last, log + contentText())?.toString() ?: return null
+            val bytes = data.toByteArray().size
+            return if (bytes <= MAX_REPLAY_BYTES) ReplayEntity(msgId, scope, data, bytes) else null
         }
 
         /** 降级重发时只撤回本次模型流，保留已执行工具、先前轮次和实际 token 用量。 */
@@ -926,7 +983,7 @@ class ChatEngine(private val app: WristApp) {
                 content = contentText().replace(TOOL_LOG_ECHO, "").replace(SENT_AT_ECHO, ""),
                 reasoning = reasoningText(),
                 reasoningMs = thinkMs + curThink,
-                steps = StoredTools.encodeSteps(steps, if (final) replay else null, replayScope),
+                steps = StoredTools.encodeSteps(steps),
                 sources = StoredTools.encodeSources(sources.values.toList()),
                 status = status,
                 error = error,
@@ -944,6 +1001,9 @@ class ChatEngine(private val app: WristApp) {
     companion object {
         const val TAG = "WristAI"
 
+        /** 原始消息保留多久：DeepSeek 的缓存闲置几小时到几天就清了 */
+        private const val REPLAY_KEEP_MS = 7 * 24 * 3600_000L
+
         /** 自动提取的记忆只保留最新这么多条，避免系统提示词越积越长 */
         const val MAX_MEMORIES = 150
 
@@ -955,10 +1015,8 @@ class ChatEngine(private val app: WristApp) {
         const val TOOL_LOG_MIN_BUDGET = 16_000
         /** 每条回答回传的工具记录上限（字）：固定值，保证同一条回答每轮发出去的内容一样，缓存才能命中 */
         const val TOOL_LOG_PER_ANSWER = 12_000
-        /** 历史超过条数上限时，每次整块丢掉这么多条（而不是每轮丢一条，那样每轮都整段缓存失效） */
-        const val WINDOW_STEP = 40
         /** 模型偶尔模仿用户消息末尾附加的发送时间 */
-        private val SENT_AT_ECHO = Regex("\\s*（发送于 [^）\\n]{1,20}）\\s*$")
+        private val SENT_AT_ECHO = Regex("\\s*（发送于 [^）\\n]{1,40}）\\s*$")
         private val TOOL_LOG_ECHO = Regex("^\\s*<tool_log>[\\s\\S]*?</tool_log>\\s*")
     }
 }

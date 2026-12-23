@@ -21,6 +21,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.supervisorScope
@@ -90,8 +91,8 @@ class VoiceManager(private val app: WristApp) {
                 val pcm = rec.record(
                     onLevel = { level, ms ->
                         // 取消后阻塞中的 read() 还可能返回最后一帧，不能把界面切回录音中
-                        val cur = _mic.value
-                        if (listenGen == myGen && cur is MicState.Listening) _mic.value = cur.copy(level = level, elapsedMs = ms)
+                        // （录音线程和识别文字的协程同时改，用原子更新，免得互相覆盖）
+                        if (listenGen == myGen) _mic.update { if (it is MicState.Listening) it.copy(level = level, elapsedMs = ms) else it }
                     },
                     onChunk = streaming?.let { st -> { chunk: ByteArray -> st.feed(chunk) } },
                 )
@@ -123,8 +124,7 @@ class VoiceManager(private val app: WristApp) {
     }
 
     private fun updatePartial(p: String) {
-        val cur = _mic.value
-        if (cur is MicState.Listening) _mic.value = cur.copy(partial = p)
+        _mic.update { if (it is MicState.Listening) it.copy(partial = p) else it }
     }
 
     /** 用户点「说完了」：停止录音，进入识别 */

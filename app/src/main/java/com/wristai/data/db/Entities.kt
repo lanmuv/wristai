@@ -72,6 +72,29 @@ data class MessageEntity(
     @ColumnInfo(defaultValue = "0") val requests: Int = 0,
 )
 
+/**
+ * 一条回答当时和接口来回的原始消息（思考、搜索结果、工具调用，JSON 数组）。
+ * 下一轮逐字回传，前缀才和服务端缓存的一致；单独放一张表，列表和导出都不会误读到它。
+ */
+@Entity(
+    tableName = "replays",
+    foreignKeys = [
+        ForeignKey(
+            entity = MessageEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["messageId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+)
+data class ReplayEntity(
+    @PrimaryKey val messageId: Long,
+    /** 服务商 + 地址 + 模型的摘要：只有完全相同时才能回传 */
+    val scope: String,
+    val data: String,
+    val bytes: Int,
+)
+
 @Immutable
 @Entity(tableName = "memories")
 data class MemoryEntity(

@@ -15,6 +15,7 @@ import com.wristai.llm.arr
 import com.wristai.llm.obj
 import com.wristai.llm.objects
 import com.wristai.llm.parseObj
+import com.wristai.llm.secure
 import com.wristai.llm.str
 import com.wristai.search.SearchClient
 import kotlinx.coroutines.CancellationException
@@ -81,7 +82,8 @@ object FetchUrlTool : AgentTool {
         if (q != null && ctx.clientSearch) {
             return WebSearchTool.searchOutput(s, q, from = url.host)
         }
-        if (!isPublicAsync(url.host)) return ToolOutput("不允许访问内网地址", isError = true)
+        // 手表上解析不出来的域名（DNS 污染、网络不稳）服务端多半能打开，先不判失败
+        if (hostKindAsync(url.host) == HostKind.PRIVATE) return PRIVATE_HOST
         val started = SystemClock.elapsedRealtime()
         for (r in readers(s)) {
             val left = REMOTE_TOTAL_MS - (SystemClock.elapsedRealtime() - started)
@@ -99,7 +101,12 @@ object FetchUrlTool : AgentTool {
             if (out != null) return out.copy(summary = out.summary + " · " + r.name)
         }
         repeat(5) {
-            if (!isPublicAsync(url.host)) return ToolOutput("不允许访问内网地址", isError = true)
+            url = url.secure()
+            when (hostKindAsync(url.host)) {
+                HostKind.PRIVATE -> return PRIVATE_HOST
+                HostKind.UNKNOWN -> return ToolOutput("域名解析失败：${url.host}（网址有误，或当前网络打不开）", isError = true)
+                HostKind.PUBLIC -> Unit
+            }
             val req = Request.Builder().url(url)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36")
                 .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
@@ -126,10 +133,14 @@ object FetchUrlTool : AgentTool {
         if (type.startsWith("image/")) {
             return ToolOutput("这个地址本身就是图片，可以直接用 ![图片]($url) 展示", summary = "图片")
         }
+        if (type.startsWith("audio/") || type.startsWith("video/") || type.startsWith("font/")) return notText(type)
         val source = body.source()
         source.request(MAX_BYTES)
         val bytes = source.buffer.let { b -> b.readByteArray(minOf(b.size, MAX_BYTES)) }
-        val text = if (type.contains("html") || type.isEmpty()) extract(bytes, url) else bytes.toString(Charsets.UTF_8)
+        if (looksBinary(type, bytes)) return notText(type)
+        // 响应头里声明的编码优先（很多 GBK 网站只写在响应头里）
+        val charset = body.contentType()?.charset()
+        val text = if (type.contains("html") || type.isEmpty()) extract(bytes, url, charset?.name()) else bytes.toString(charset ?: Charsets.UTF_8)
         return ToolOutput(
             text.take(MAX_CHARS) + if (text.length > MAX_CHARS) "\n…（已截断）" else "",
             summary = "${text.length} 字",
@@ -212,8 +223,17 @@ object FetchUrlTool : AgentTool {
         }?.trim()
     }
 
-    private fun extract(bytes: ByteArray, baseUrl: String): String {
-        val doc = Jsoup.parse(bytes.inputStream(), null, baseUrl)
+    private fun notText(type: String) =
+        ToolOutput("这个地址是文件（${type.substringBefore(';').ifBlank { "二进制" }}），不是网页，无法读取正文", isError = true, summary = "不是网页")
+
+    /** PDF、压缩包等：按文本解码只会得到几万字乱码，白白占满上下文 */
+    internal fun looksBinary(type: String, bytes: ByteArray): Boolean {
+        if (bytes.size >= 4 && bytes[0] == '%'.code.toByte() && bytes[1] == 'P'.code.toByte() && bytes[2] == 'D'.code.toByte() && bytes[3] == 'F'.code.toByte()) return true
+        return !type.startsWith("text/") && (0 until minOf(bytes.size, 1024)).any { bytes[it] == 0.toByte() }
+    }
+
+    internal fun extract(bytes: ByteArray, baseUrl: String, charset: String? = null): String {
+        val doc = Jsoup.parse(bytes.inputStream(), charset, baseUrl)
         doc.select("script, style, noscript, iframe, svg, nav, footer, header, aside, form, button").remove()
         val root = doc.selectFirst("article") ?: doc.selectFirst("main") ?: doc.body() ?: return doc.text()
         val lines = LinkedHashSet<String>()
@@ -246,13 +266,26 @@ object FetchUrlTool : AgentTool {
         }
     }
 
-    internal fun isPublic(host: String): Boolean = runCatching {
-        InetAddress.getAllByName(host).none { a ->
-            a.isLoopbackAddress || a.isSiteLocalAddress || a.isLinkLocalAddress || a.isAnyLocalAddress
-        }
-    }.getOrDefault(false)
+    /** UNKNOWN：域名解析失败 */
+    internal enum class HostKind { PUBLIC, PRIVATE, UNKNOWN }
 
-    private suspend fun isPublicAsync(host: String) = withContext(Dispatchers.IO) { isPublic(host) }
+    private val PRIVATE_HOST = ToolOutput("不允许访问内网地址", isError = true)
+
+    internal fun hostKind(host: String): HostKind = try {
+        if (InetAddress.getAllByName(host).any(::isPrivate)) HostKind.PRIVATE else HostKind.PUBLIC
+    } catch (e: Exception) {
+        HostKind.UNKNOWN
+    }
+
+    /** 198.18.0.0/15 不算内网：手机上的代理软件用它做 fake-ip，挡掉就什么网页都打不开了 */
+    private fun isPrivate(a: InetAddress): Boolean {
+        if (a.isLoopbackAddress || a.isSiteLocalAddress || a.isLinkLocalAddress || a.isAnyLocalAddress) return true
+        val b = a.address.map { it.toInt() and 0xFF }
+        return if (b.size == 4) b[0] == 100 && b[1] in 64..127 // 运营商级 NAT（Tailscale 等也用）
+        else b[0] and 0xFE == 0xFC // IPv6 内网地址 fc00::/7
+    }
+
+    private suspend fun hostKindAsync(host: String) = withContext(Dispatchers.IO) { hostKind(host) }
 }
 
 object WebSearchTool : AgentTool {
@@ -260,6 +293,9 @@ object WebSearchTool : AgentTool {
     override val label = "联网搜索"
     override val description = "搜索互联网获取最新信息（新闻、价格、天气以外的实时信息、不确定的事实）。返回若干条结果的标题、链接和摘要；需要细节时再用 fetch_url 读取。"
     override val parameters = schema(Triple("query", "string", "搜索关键词，简洁明确"))
+
+    /** 要够 3 个引擎依次超时（每个 12 秒） */
+    override val timeoutMs = 45_000L
 
     override fun title(args: JsonObject) = "搜索：${args.argStr("query").take(20)}"
 

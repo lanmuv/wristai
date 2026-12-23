@@ -38,7 +38,7 @@ object AnthropicAdapter : ProtocolAdapter {
             put("max_tokens", req.maxTokens + budget)
             put("stream", true)
             // Claude 的上下文缓存要显式打断点（DeepSeek 自动按前缀缓存，不需要）：
-            // 系统提示词一个，历史末尾一个；同一条回答的多轮工具调用和下一条消息都能读到缓存
+            // 系统提示词一个，历史末尾一个，最近一批工具结果一个（否则每多一轮工具，前面几轮的网页全文都按原价重算）
             val claudeCache = v == Vendor.ANTHROPIC
             if (req.system.isNotBlank()) {
                 if (claudeCache) putJsonArray("system") {
@@ -47,41 +47,23 @@ object AnthropicAdapter : ProtocolAdapter {
             }
             putJsonArray("messages") {
                 req.history.forEachIndexed { i, m ->
+                    val replay = m.replay
+                    if (v == Vendor.DEEPSEEK && m.role == "assistant" && replay != null) {
+                        replay.forEach { add(it) }
+                        return@forEachIndexed
+                    }
                     addJsonObject {
                         put("role", m.role)
-                        val replay = m.replay
-                        if (v == Vendor.DEEPSEEK && m.role == "assistant" && replay != null) {
-                            putJsonArray("content") {
-                                replay.forEach { add(it) }
-                                addJsonObject { put("type", "text"); put("text", m.replayText) }
-                            }
-                        } else if (claudeCache && i == req.history.lastIndex) {
+                        if (claudeCache && i == req.history.lastIndex) {
                             putJsonArray("content") {
                                 addJsonObject { put("type", "text"); put("text", m.text); putJsonObject("cache_control") { put("type", "ephemeral") } }
                             }
                         } else put("content", m.text)
                     }
                 }
-                req.turn.forEach { item ->
-                    when (item) {
-                        is TurnItem.Assistant -> addJsonObject {
-                            put("role", "assistant")
-                            put("content", item.raw)
-                        }
-                        is TurnItem.ToolResults -> addJsonObject {
-                            put("role", "user")
-                            putJsonArray("content") {
-                                item.results.forEach { r ->
-                                    addJsonObject {
-                                        put("type", "tool_result")
-                                        put("tool_use_id", r.callId)
-                                        put("content", r.content)
-                                        if (r.isError) put("is_error", true)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                val lastResults = req.turn.indexOfLast { it is TurnItem.ToolResults }
+                req.turn.forEachIndexed { n, item ->
+                    add(turnMessage(item, cache = claudeCache && n == lastResults, note = if (n == req.turn.lastIndex) req.finalNote else ""))
                 }
             }
             val tools = buildJsonArray {
@@ -111,12 +93,16 @@ object AnthropicAdapter : ProtocolAdapter {
                     }
                 }
             }
-            if (tools.isNotEmpty()) put("tools", tools)
+            if (tools.isNotEmpty()) {
+                put("tools", tools)
+                if (req.finalNote.isNotEmpty()) putJsonObject("tool_choice") { put("type", "none") }
+            }
             when {
                 req.effort == Effort.DEFAULT -> Unit
                 req.effort == Effort.OFF -> if (v == Vendor.DEEPSEEK) putJsonObject("thinking") { put("type", "disabled") }
                 v == Vendor.ANTHROPIC -> {
-                    putJsonObject("thinking") { put("type", "adaptive") }
+                    // 现在的模型默认不返回思考内容（display 默认 omitted），要显式要摘要，思考过程才有字
+                    putJsonObject("thinking") { put("type", "adaptive"); put("display", "summarized") }
                     putJsonObject("output_config") {
                         put("effort", when (req.effort) {
                             Effort.LOW -> "low"
@@ -144,6 +130,49 @@ object AnthropicAdapter : ProtocolAdapter {
             .build()
     }
 
+    private fun turnMessage(item: TurnItem, cache: Boolean = false, note: String = ""): JsonObject = buildJsonObject {
+        when (item) {
+            is TurnItem.Assistant -> {
+                put("role", "assistant")
+                put("content", item.raw)
+            }
+            is TurnItem.ToolResults -> {
+                put("role", "user")
+                putJsonArray("content") {
+                    item.results.forEachIndexed { k, r ->
+                        addJsonObject {
+                            put("type", "tool_result")
+                            put("tool_use_id", r.callId)
+                            put("content", r.content)
+                            if (r.isError) put("is_error", true)
+                            if (cache && k == item.results.lastIndex) putJsonObject("cache_control") { put("type", "ephemeral") }
+                        }
+                    }
+                    if (note.isNotEmpty()) addJsonObject { put("type", "text"); put("text", note) }
+                }
+            }
+        }
+    }
+
+    /**
+     * 一条回答的全部原始消息，存下来给后面的对话逐字回传。
+     * DeepSeek 的缓存只认完整一致的前缀：实测（2026-12）少了思考块或换个顺序，追问只命中 8%，原样回传命中 98%。
+     * 新联网工具（带 kind）的搜索结果跨轮会被服务端丢弃，只有带签名的「读取链接」能留下，其余靠 [fallback] 里的明文记录。
+     */
+    fun replayMessages(turn: List<TurnItem>, last: JsonElement, fallback: String): JsonArray? {
+        val items = turn + TurnItem.Assistant(last)
+        val blocks = items.filterIsInstance<TurnItem.Assistant>().flatMap { (it.raw as? JsonArray)?.objects().orEmpty() }
+        if (blocks.isEmpty()) return null
+        if (blocks.none { it.str("kind") != null }) return JsonArray(items.map { turnMessage(it) })
+        val uses = blocks.filter { it.str("type") == "server_tool_use" }.associateBy { it.str("id") }
+        val pairs = blocks.filter {
+            it.str("type") == "web_fetch_tool_result" && !it.str("signature").isNullOrBlank() && it.obj("content")?.str("type") == "web_fetch_result"
+        }.flatMap { r -> uses[r.str("tool_use_id")]?.let { listOf(it, r) }.orEmpty() }
+        if (pairs.isEmpty()) return null
+        val text = buildJsonObject { put("type", "text"); put("text", fallback) }
+        return JsonArray(listOf(turnMessage(TurnItem.Assistant(JsonArray(pairs + text)))))
+    }
+
     /**
      * DeepSeek 新联网工具（deepseek_web_search / deepseek_read_url）只在没有客户端工具时用。
      * 实测（2026-12）：和客户端工具同时提供时，模型一旦先调用客户端工具（如获取时间），
@@ -166,7 +195,7 @@ object AnthropicAdapter : ProtocolAdapter {
         }
     }
 
-    override fun newParser(req: LlmRequest): StreamParser = Parser(req.provider.vendor)
+    override fun newParser(req: LlmRequest): StreamParser = Parser()
 
     private class Block(
         val type: String,
@@ -175,7 +204,10 @@ object AnthropicAdapter : ProtocolAdapter {
         var signature: String = "",
         /** DeepSeek 新联网工具的调用块：内容在开头一次给全，回传时原样带上 */
         var complete: Boolean = false,
-    )
+    ) {
+        /** Claude 联网回答的引用标注：回传时少了它就算改动过历史，后面的思考块会被拒收 */
+        val citations = mutableListOf<JsonObject>()
+    }
 
     /** 把一次服务端联网调用转成时间线上的一步 */
     private fun serverStep(id: String, action: String, input: JsonObject, kind: String): LlmEvent.ServerStep {
@@ -207,7 +239,7 @@ object AnthropicAdapter : ProtocolAdapter {
         return listOf(meta, snippet).filter { it.isNotBlank() }.joinToString("\n")
     }
 
-    private class Parser(private val vendor: Vendor) : StreamParser {
+    private class Parser : StreamParser {
         override var terminal = false
             private set
         private val blocks = sortedMapOf<Int, Block>()
@@ -300,6 +332,7 @@ object AnthropicAdapter : ProtocolAdapter {
                         "text_delta" -> d.str("text")?.let { b.acc.append(it); out += LlmEvent.Text(it) }
                         "input_json_delta" -> d.str("partial_json")?.let { b.acc.append(it) }
                         "citations_delta" -> d.obj("citation")?.let { c ->
+                            b.citations += c
                             c.str("url")?.let {
                                 out += LlmEvent.Sources(listOf(Source(c.str("title") ?: it, it, cited = c.str("cited_text").orEmpty())))
                             }
@@ -326,7 +359,11 @@ object AnthropicAdapter : ProtocolAdapter {
                     o.obj("delta")?.str("stop_reason")?.let { stop = it }
                     o.obj("usage")?.let(::takeUsage)
                 }
-                "error" -> throw LlmException(o.obj("error")?.str("message") ?: o.toString())
+                // 过载、限流、内部错误是暂时的：还没输出内容时可以自动重试
+                "error" -> throw LlmException(
+                    o.obj("error")?.str("message") ?: o.toString(),
+                    retryable = o.obj("error")?.str("type") in setOf("overloaded_error", "api_error", "rate_limit_error", "timeout_error"),
+                )
             }
             return out
         }
@@ -345,35 +382,6 @@ object AnthropicAdapter : ProtocolAdapter {
         private fun serverInput(b: Block) = if (b.acc.isNotBlank()) parseArgs(b.acc.toString())
             else b.start.obj("input") ?: JsonObject(emptyMap())
 
-        /** 跨轮实测可用：旧搜索结果、含签名的 read_link。整对保留，不重写签名或密文。 */
-        private fun replayBlocks(): JsonArray? {
-            if (vendor != Vendor.DEEPSEEK) return null
-            val uses = done.values.filter { it.type == "server_tool_use" }.associateBy { it.start.str("id") }
-            val pairs = buildJsonArray {
-                for (b in done.values) {
-                    val id = b.start.str("tool_use_id") ?: continue
-                    val use = uses[id] ?: continue
-                    when (b.type) {
-                        "web_search_tool_result" -> {
-                            if (use.start.str("name") != "web_search" || b.start.str("kind") != null ||
-                                b.start.arr("content")?.objects()?.none { !it.str("encrypted_content").isNullOrBlank() } != false
-                            ) continue
-                            add(JsonObject(use.start + ("input" to serverInput(use))))
-                        }
-                        "web_fetch_tool_result" -> {
-                            if (b.start.str("signature").isNullOrBlank() ||
-                                b.start.obj("content")?.str("type") != "web_fetch_result"
-                            ) continue
-                            add(use.start)
-                        }
-                        else -> continue
-                    }
-                    add(b.start)
-                }
-            }
-            return pairs.takeIf { it.isNotEmpty() }
-        }
-
         /** 重建本轮 assistant 内容块，供工具循环原样回传 */
         private fun rawContent(): JsonArray = buildJsonArray {
             (done + blocks).values.forEach { b ->
@@ -387,6 +395,7 @@ object AnthropicAdapter : ProtocolAdapter {
                     "text" -> if (b.acc.isNotEmpty()) addJsonObject {
                         put("type", "text")
                         put("text", b.acc.toString())
+                        if (b.citations.isNotEmpty()) put("citations", JsonArray(b.citations))
                     }
                     "tool_use" -> addJsonObject {
                         put("type", "tool_use")
@@ -394,19 +403,10 @@ object AnthropicAdapter : ProtocolAdapter {
                         put("name", b.start.str("name").orEmpty())
                         put("input", parseArgs(b.acc.toString()) as JsonElement)
                     }
-                    // Claude 要求服务端工具块也一并回传；DeepSeek 新联网工具要求原样回传（含 kind / signature），
-                    // DeepSeek 旧 web_search 实测不需要，省流量
-                    "server_tool_use" -> when {
-                        b.complete -> add(b.start)
-                        vendor == Vendor.ANTHROPIC -> addJsonObject {
-                            put("type", "server_tool_use")
-                            put("id", b.start.str("id").orEmpty())
-                            put("name", b.start.str("name").orEmpty())
-                            put("input", parseArgs(b.acc.toString()) as JsonElement)
-                        }
-                    }
-                    "web_search_tool_result", "web_fetch_tool_result" ->
-                        if (vendor == Vendor.ANTHROPIC || b.start.str("kind") != null) add(b.start)
+                    // 服务端工具块也要原样回传（含 kind / signature）。以前为省流量去掉了 DeepSeek 旧搜索的结果：
+                    // 同一轮里又搜索又调用客户端工具时，模型下一次请求就看不到搜索结果，只好重搜一遍，缓存也断了
+                    "server_tool_use" -> add(if (b.complete) b.start else JsonObject(b.start + ("input" to serverInput(b))))
+                    "web_search_tool_result", "web_fetch_tool_result" -> add(b.start)
                 }
             }
         }
@@ -419,7 +419,7 @@ object AnthropicAdapter : ProtocolAdapter {
             if (inputTokens > 0 || outputTokens > 0) out += LlmEvent.Usage(inputTokens, outputTokens, cachedTokens)
             out += LlmEvent.Completed(
                 rawContent(), if (calls.isNotEmpty()) "tool_use" else stop,
-                replayBlocks(), searchFailed = searchErrors > 0 && !searchSucceeded,
+                searchFailed = searchErrors > 0 && !searchSucceeded,
             )
             return out
         }

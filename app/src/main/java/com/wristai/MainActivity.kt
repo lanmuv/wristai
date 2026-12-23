@@ -49,8 +49,9 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 // 录音期间无条件亮屏：息屏会让录音中断、识别失败
-                combine(app.engine.busy, app.voice.speaking, app.voice.mic, app.settings.state) { busy, speaking, mic, s ->
-                    mic != MicState.Idle || (s.ui.keepScreenOn && (busy || speaking != null))
+                // 等用户回答提问时不算「生成中」：没人看着就让它正常息屏，否则会一直亮到没电
+                combine(app.engine.busy, app.engine.ask, app.voice.speaking, app.voice.mic, app.settings.state) { busy, ask, speaking, mic, s ->
+                    mic != MicState.Idle || (s.ui.keepScreenOn && ((busy && ask == null) || speaking != null))
                 }.collect { keep ->
                     if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

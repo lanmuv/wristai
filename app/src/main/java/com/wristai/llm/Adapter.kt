@@ -30,6 +30,8 @@ internal fun checkFinish(reason: String, hasCalls: Boolean) {
         "stop", "end_turn", "stop_sequence", "pause_turn" -> Unit
         "tool_calls", "tool_use" -> if (!hasCalls) throw LlmException("工具调用不完整")
         "length", "max_tokens", "max_output_tokens" -> throw LlmException("达到输出长度上限，回答已截断", truncated = true)
+        "refusal", "content_filter", "safety", "prohibited_content", "blocklist" ->
+            throw LlmException("模型出于安全策略拒绝了这次回答，请换个问法或换个模型")
         else -> throw LlmException("回答未正常完成（${reason.take(64)}）")
     }
 }
@@ -66,6 +68,19 @@ object Caps {
         Effort.MAX -> 16384
         else -> 0
     }
+
+    /** 辅助调用（标题、追问、压缩等）能可靠关掉思考的服务商 */
+    private val canDisableThinking = setOf(Vendor.DEEPSEEK, Vendor.QWEN, Vendor.GLM, Vendor.SILICONFLOW, Vendor.DOUBAO, Vendor.KIMI)
+
+    fun auxEffort(v: Vendor): Effort = when (v) {
+        in canDisableThinking, Vendor.GEMINI -> Effort.OFF
+        Vendor.ANTHROPIC, Vendor.OPENAI -> Effort.LOW
+        else -> Effort.DEFAULT
+    }
+
+    /** 思考关不掉时多留的输出额度：否则 40 个 token 的标题全被思考用光，什么也拿不到 */
+    fun auxHeadroom(v: Vendor): Int = if (v in canDisableThinking) 0 else AUX_THINKING
+    const val AUX_THINKING = 2048
 
     /** DeepSeek 只接受 low / high / max */
     fun deepseekEffort(e: Effort): String = when (e) {

@@ -14,6 +14,7 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -26,6 +27,8 @@ data class SearchResult(val title: String, val url: String, val snippet: String)
 
 /** 第三方搜索引擎（模型没有原生搜索时，作为 web_search 工具提供给模型） */
 object SearchClient {
+    /** 单个引擎最多等多久（最多试 3 个，工具总时限见 WebSearchTool） */
+    internal var engineTimeoutMs = 12_000L
 
     /** 搜索引擎自己的 Key；DeepSeek 没单独填时用 DeepSeek 服务商的 Key */
     fun ownKey(s: AppSettings, e: SearchEngine = s.search.engine) = s.search.keys[e.name].orEmpty()
@@ -61,7 +64,9 @@ object SearchClient {
         var empty: Outcome? = null
         for (e in engines) {
             try {
-                val r = searchWith(s, e, query)
+                // 单个引擎卡住时不能把整个工具的时间用完，否则后面的备用引擎永远轮不到
+                val r = withTimeoutOrNull(engineTimeoutMs) { searchWith(s, e, query) }
+                    ?: throw LlmException("${e.label} ${engineTimeoutMs / 1000} 秒没有响应")
                 if (r.isNotEmpty()) return Outcome(e, r)
                 if (empty == null) empty = Outcome(e, r)
             } catch (c: CancellationException) {

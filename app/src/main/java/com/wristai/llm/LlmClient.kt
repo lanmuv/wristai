@@ -1,7 +1,6 @@
 package com.wristai.llm
 
 import com.wristai.data.settings.ProviderConfig
-import com.wristai.data.settings.Vendor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -74,8 +73,10 @@ object LlmClient {
         }
     }.buffer(Channel.UNLIMITED)
 
-    /** 非交互的辅助调用：收集全部正文（标题、追问、压缩等） */
-    /** [allowTruncated]：只取开头一部分就够用的调用（如标题），达到长度上限时返回已收到的正文 */
+    /**
+     * 非交互的辅助调用：收集全部正文（标题、追问、压缩等）。
+     * [allowTruncated]：只取开头一部分就够用的调用（如标题），达到长度上限时返回已收到的正文
+     */
     suspend fun complete(req: LlmRequest, allowTruncated: Boolean = false): String {
         val sb = StringBuilder()
         var completed = false
@@ -97,8 +98,8 @@ object LlmClient {
     }
 
     suspend fun listModels(p: ProviderConfig): List<String> = withContext(Dispatchers.IO) {
-        val request = if (p.vendor == Vendor.DEEPSEEK) {
-            // DeepSeek 各个端点共用同一个模型列表接口
+        val request = if (p.officialDeepSeek) {
+            // DeepSeek 各个端点共用同一个模型列表接口。只对官方地址这样做：中转站的 Key 不能发给官方
             Request.Builder().url("https://api.deepseek.com/models")
                 .header("Authorization", "Bearer ${p.apiKey}").get().build()
         } else {

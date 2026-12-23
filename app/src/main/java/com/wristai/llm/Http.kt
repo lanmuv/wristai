@@ -11,6 +11,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
@@ -109,6 +110,9 @@ suspend fun <T> Call.awaitUse(block: (Response) -> T): T = coroutineScope {
         watcher.cancel()
     }
 }
+
+/** 系统禁止明文 HTTP（targetSdk 28+ 默认）：标准端口的 http 地址直接改用 https，绝大多数网站都支持 */
+internal fun HttpUrl.secure(): HttpUrl = if (!isHttps && port == 80) newBuilder().scheme("https").port(443).build() else this
 
 /** 一条 SSE 事件 */
 data class SseEvent(val event: String?, val data: String)

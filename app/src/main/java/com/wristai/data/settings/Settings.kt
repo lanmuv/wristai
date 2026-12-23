@@ -2,6 +2,7 @@ package com.wristai.data.settings
 
 import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** 接口协议 */
 @Serializable
@@ -49,7 +50,11 @@ data class ProviderConfig(
     val apiKey: String = "",
     val models: List<String> = emptyList(),
     val enabled: Boolean = true,
-)
+) {
+    /** 地址真的是 DeepSeek 官方：只有这时 Key 才能用于官方的搜索 / 抓取 / 语音 / 模型列表接口 */
+    val officialDeepSeek: Boolean
+        get() = vendor == Vendor.DEEPSEEK && baseUrl.trim().toHttpUrlOrNull()?.host.orEmpty().let { it == "deepseek.com" || it.endsWith(".deepseek.com") }
+}
 
 /** 联网搜索模式 */
 @Serializable
@@ -176,8 +181,8 @@ data class AppSettings(
     val v: Int = 0,
 ) {
     val provider: ProviderConfig? get() = providers.firstOrNull { it.enabled && it.id == providerId }
-    /** 第一个填了 Key 的 DeepSeek 服务商的 Key（Search / Fetch API 共用） */
-    val deepseekKey: String get() = providers.firstOrNull { it.enabled && it.vendor == Vendor.DEEPSEEK && it.apiKey.isNotBlank() }?.apiKey.orEmpty()
+    /** 第一个填了 Key 的 DeepSeek 官方服务商的 Key（Search / Fetch / 语音 API 共用；中转站的 Key 不算） */
+    val deepseekKey: String get() = providers.firstOrNull { it.enabled && it.officialDeepSeek && it.apiKey.isNotBlank() }?.apiKey.orEmpty()
 
     val persona: Persona get() = personas.firstOrNull { it.id == personaId } ?: personas.firstOrNull() ?: Presets.defaultPersonas()[0]
 

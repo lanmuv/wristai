@@ -78,6 +78,19 @@ internal fun compressionEnd(messages: List<MessageEntity>, keep: Int): Int {
     return 0
 }
 
+/** 历史超过条数上限时，每次整块丢掉的条数上限（而不是每轮丢一条，那样每轮都整段缓存失效） */
+private const val WINDOW_STEP = 40
+
+/**
+ * 历史共 [total] 条、上限 [limit] 条时，从最早处丢掉几条。按块丢，前缀才能连续多轮不变；
+ * 块不超过上限的一半，所以至少还留着 limit / 2 条（上限只有 20 条时不能一次丢掉 40 条）。
+ */
+internal fun historyDrop(total: Int, limit: Int): Int {
+    if (total <= limit) return 0
+    val step = minOf(WINDOW_STEP, limit / 2).coerceAtLeast(1)
+    return (total - limit + step - 1) / step * step
+}
+
 internal data class SearchAccess(val native: Boolean, val client: Boolean)
 
 internal fun searchAccess(mode: SearchMode, nativeAvailable: Boolean, clientAvailable: Boolean) = SearchAccess(

@@ -28,7 +28,12 @@ internal class SearchSession(
     private var access = searchAccess(s.search.mode, Caps.nativeSearch(provider), configured)
     private var legacy = deepSeek && key in legacyOnly
     private var history = history
-    private var failedOver = false
+    /** 中途换成了客户端搜索：这条回答里的原生搜索块不能再回传 */
+    var failedOver = false
+        private set
+    /** 接口拒收了原样回传的历史（签名过期等） */
+    var replayRejected = false
+        private set
     val client get() = access.client
     val native get() = access.native
 
@@ -72,6 +77,7 @@ internal class SearchSession(
                 if (e.httpCode == 400 && history.any { it.replay != null }) {
                     // 签名过期、密钥轮换等情况下仍有完整的纯文本后备。
                     history = history.map { it.copy(replay = null) }
+                    replayRejected = true
                     retry("改用历史搜索摘要")
                     continue
                 }

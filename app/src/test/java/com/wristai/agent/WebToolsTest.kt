@@ -1,0 +1,77 @@
+package com.wristai.agent
+
+import com.wristai.agent.tools.FetchUrlTool
+import com.wristai.agent.tools.FetchUrlTool.HostKind
+import com.wristai.data.settings.AppSettings
+import com.wristai.data.settings.Presets
+import com.wristai.data.settings.SearchEngine
+import com.wristai.data.settings.SearchSettings
+import com.wristai.llm.secure
+import com.wristai.search.SearchClient
+import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WebToolsTest {
+    @Test fun classifiesHosts() {
+        for (h in listOf("127.0.0.1", "10.0.0.1", "192.168.1.1", "172.16.0.1", "169.254.1.1", "100.64.0.1", "100.127.1.1", "::1", "fd12::1", "fe80::1", "0.0.0.0"))
+            assertEquals(h, HostKind.PRIVATE, FetchUrlTool.hostKind(h))
+        // 198.18 是代理软件的 fake-ip，不能挡
+        for (h in listOf("1.1.1.1", "100.63.0.1", "100.128.0.1", "198.18.0.5", "2606:4700::1111"))
+            assertEquals(h, HostKind.PUBLIC, FetchUrlTool.hostKind(h))
+        assertEquals(HostKind.UNKNOWN, FetchUrlTool.hostKind("no-such-host.invalid"))
+    }
+
+    @Test fun upgradesPlainHttpOnDefaultPortOnly() {
+        assertEquals("https://a.com/x?y=1", "http://a.com/x?y=1".toHttpUrl().secure().toString())
+        assertEquals("http://a.com:8080/", "http://a.com:8080/".toHttpUrl().secure().toString())
+        assertEquals("https://a.com/", "https://a.com/".toHttpUrl().secure().toString())
+    }
+
+    @Test fun binaryIsNotDecodedAsText() {
+        assertTrue(FetchUrlTool.looksBinary("application/octet-stream", byteArrayOf(80, 75, 3, 4, 0, 0)))
+        assertTrue(FetchUrlTool.looksBinary("text/html", "%PDF-1.7".toByteArray()))
+        assertFalse(FetchUrlTool.looksBinary("application/json", "{\"a\":1}".toByteArray()))
+        assertFalse(FetchUrlTool.looksBinary("text/plain", "ab".toByteArray(Charsets.UTF_16LE)))
+    }
+
+    @Test fun charsetFromHeaderIsHonoured() {
+        val html = "<html><head><title>标题</title></head><body><p>简体中文内容</p></body></html>".toByteArray(charset("GBK"))
+        assertTrue(FetchUrlTool.extract(html, "https://a.com/", "GBK").contains("简体中文内容"))
+    }
+
+    /** 第一个引擎连上了但不返回：到时间就换下一个，而不是把整个工具的时间耗光 */
+    @Test fun hangingEngineFallsThroughToNext() {
+        val server = MockWebServer().apply { start() }
+        val old = SearchClient.engineTimeoutMs
+        try {
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            server.enqueue(MockResponse().setBody("""{"results":[{"title":"T","url":"https://a.com","text":"正文"}]}"""))
+            SearchClient.engineTimeoutMs = 700
+            val url = server.url("/").toString()
+            val s = AppSettings(
+                providers = emptyList(),
+                search = SearchSettings(engine = SearchEngine.TAVILY, keys = mapOf("TAVILY" to "t", "EXA" to "e"), urls = mapOf("TAVILY" to url, "EXA" to url)),
+            )
+            val out = runBlocking { SearchClient.searchAny(s, "q") }
+            assertEquals(SearchEngine.EXA, out.engine)
+        } finally {
+            SearchClient.engineTimeoutMs = old
+            server.shutdown()
+        }
+    }
+
+    /** 中转站的 Key 不能发给 DeepSeek 官方接口 */
+    @Test fun relayKeyIsNotUsedForOfficialEndpoints() {
+        val ds = Presets.providerTemplates().first { it.id == "deepseek" }.copy(apiKey = "relay")
+        assertEquals("relay", AppSettings(providers = listOf(ds)).deepseekKey)
+        for (u in listOf("https://relay.example.com/anthropic", "https://deepseek.com.evil.com", "https://notdeepseek.com", ""))
+            assertEquals(u, "", AppSettings(providers = listOf(ds.copy(baseUrl = u))).deepseekKey)
+    }
+}

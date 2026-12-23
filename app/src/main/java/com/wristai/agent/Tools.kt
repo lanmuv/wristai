@@ -36,9 +36,6 @@ data class Step(
     val len: Int = 0,
     /** 工具返回内容（截断），后续对话时作为工具记录回传给模型，界面不显示 */
     val result: String = "",
-    /** 每条回答至多一份，附在首个步骤，仅供同模型跨轮回传。 */
-    val replay: JsonArray? = null,
-    val replayScope: String? = null,
 )
 
 data class ToolOutput(

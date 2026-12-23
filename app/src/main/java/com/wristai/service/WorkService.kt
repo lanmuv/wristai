@@ -24,7 +24,9 @@ class WorkService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            // 必须带 startId：生成刚结束就开始朗读时，STOP 后面紧跟着一个新的 START，
+            // 不带 startId 会连同还没处理的 START 一起停掉，系统随即以「没有调用 startForeground」让应用崩溃
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         startForeground(NOTIFY_ID, notification(intent?.getStringExtra(EXTRA_TEXT) ?: "正在生成回答…"))
@@ -89,7 +91,7 @@ class WorkService : Service() {
             refs--
             if (refs == 0) runCatching {
                 ctx.startService(Intent(ctx, WorkService::class.java).setAction(ACTION_STOP))
-            }
+            }.onFailure { ctx.stopService(Intent(ctx, WorkService::class.java)) }
         }
     }
 }

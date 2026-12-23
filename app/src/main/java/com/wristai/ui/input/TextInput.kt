@@ -1,5 +1,6 @@
 package com.wristai.ui.input
 
+import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.drawable.GradientDrawable
@@ -61,6 +62,7 @@ import androidx.core.graphics.ColorUtils
 import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.Text
 import com.wristai.WristApp
+import com.wristai.ui.LocalPermissions
 import com.wristai.ui.common.Overlays
 import com.wristai.ui.common.RoundButton
 import com.wristai.ui.common.WIcons
@@ -95,6 +97,7 @@ fun TextInputScreen(req: TextRequest, close: () -> Unit) {
     var reveal by remember { mutableStateOf(!req.secret) }
     val ctx = LocalContext.current
     val voice = WristApp.instance.voice
+    val perms = LocalPermissions.current
 
     /** 在光标处插入（系统输入法和内置键盘共用） */
     fun insert(s: String) {
@@ -121,7 +124,9 @@ fun TextInputScreen(req: TextRequest, close: () -> Unit) {
         if (clip.isEmpty()) WristApp.instance.engine.notify("剪贴板是空的") else insert(clip)
     }
 
-    fun dictate() = voice.startListening { r -> if (r.isNotBlank()) insert(r) }
+    fun dictate() = perms.request(Manifest.permission.RECORD_AUDIO) {
+        voice.startListening { r -> if (r.isNotBlank()) insert(r) }
+    }
 
     fun submit() {
         req.onDone(value.text)

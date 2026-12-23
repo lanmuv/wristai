@@ -5,6 +5,7 @@ import com.wristai.data.settings.Presets
 import com.wristai.agent.Prompts
 import com.wristai.agent.SearchSession
 import com.wristai.agent.ToolRegistry
+import com.wristai.data.db.MemoryEntity
 import com.wristai.data.settings.AppSettings
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -36,6 +37,22 @@ class LiveDeepSeekTest {
     }
 
     private fun collect(req: LlmRequest): List<LlmEvent> = runBlocking { LlmClient.stream(req).toList() }
+
+    /** 和 App 一样把工具循环走完，返回可以原样回传的全部消息和最后一次的回答 */
+    private fun answer(req: LlmRequest): Pair<kotlinx.serialization.json.JsonArray?, String> {
+        val turn = mutableListOf<TurnItem>()
+        while (true) {
+            val ev = collect(req.copy(turn = turn.toList()))
+            val calls = ev.filterIsInstance<LlmEvent.ToolCall>()
+            println("round ${turn.size / 2 + 1}: ${ev.filterIsInstance<LlmEvent.Usage>().last()} calls=${calls.map { it.name }}")
+            val raw = ev.filterIsInstance<LlmEvent.Completed>().single().raw
+            if (calls.isEmpty()) return AnthropicAdapter.replayMessages(turn, raw, text(ev)) to text(ev)
+            assertTrue("工具轮数过多", turn.size < 12)
+            turn += TurnItem.Assistant(raw)
+            turn += TurnItem.ToolResults(calls.map { ToolResult(it.id, it.name, "2026年12月23日 星期三 16:53，电量 80%") })
+            Thread.sleep(4000)
+        }
+    }
     private fun text(ev: List<LlmEvent>) = ev.filterIsInstance<LlmEvent.Text>().joinToString("") { it.text }
 
     /** v4-pro 不支持 deepseek_web_search，必须自动走旧版 web_search，且能真的搜到 */
@@ -59,12 +76,12 @@ class LiveDeepSeekTest {
         val q = HistMsg("user", "搜索一下英伟达最近一个交易日的收盘价，只回答数字")
         val first = collect(LlmRequest(p, "deepseek-v4-pro", "", listOf(q), nativeSearch = true, effort = Effort.OFF))
         val done = first.filterIsInstance<LlmEvent.Completed>().single()
-        println("replay blocks: ${done.replay?.size}")
         val answer = text(first)
+        val replay = AnthropicAdapter.replayMessages(emptyList(), done.raw, answer)
         val second = collect(
             LlmRequest(
                 p, "deepseek-v4-pro", "",
-                listOf(q, HistMsg("assistant", answer, replay = done.replay, replayText = answer), HistMsg("user", "刚才搜索结果里第一条的网站标题是什么？不要再搜索")),
+                listOf(q, HistMsg("assistant", answer, replay = replay), HistMsg("user", "刚才搜索结果里第一条的网站标题是什么？不要再搜索")),
                 effort = Effort.OFF,
             ),
         )
@@ -84,7 +101,7 @@ class LiveDeepSeekTest {
         val tools = ToolRegistry.enabled(s, false)
         val q = listOf(HistMsg("user", "先调用获取时间工具确认现在的准确时间，然后告诉我今天的科技新闻"))
         val session = SearchSession(s, p, q)
-        val sys = Prompts.system(s, "", emptyList(), tools, session.label(tools))
+        val sys = Prompts.system(s, "", tools, session.label(tools))
         repeat(2) { attempt ->
             val turn = mutableListOf<TurnItem>()
             var searched = false
@@ -109,18 +126,20 @@ class LiveDeepSeekTest {
         val s = AppSettings(providers = listOf(p), providerId = p.id, model = "deepseek-flash", effort = Effort.HIGH)
         val tools = ToolRegistry.enabled(s, false).map { it.spec() }
         val q = HistMsg("user", "搜索一下英伟达最近一个交易日的收盘价，简短回答")
-        val first = collect(LlmRequest(p, s.model, "", listOf(q), tools = tools, effort = s.effort, nativeSearch = true))
-        val done = first.filterIsInstance<LlmEvent.Completed>().single()
-        val answer = text(first)
-        println("replay blocks: ${done.replay?.size}; turn1: ${answer.take(120)}")
-        assertTrue(done.replay != null)
+        val (replay, answer) = answer(LlmRequest(p, s.model, "", listOf(q), tools = tools, effort = s.effort, nativeSearch = true))
+        assertTrue(replay != null)
+        Thread.sleep(5000)
         val second = collect(
             LlmRequest(
                 p, s.model, "",
-                listOf(q, HistMsg("assistant", answer, replay = done.replay, replayText = answer), HistMsg("user", "刚才搜索结果里第一条的网站标题是什么？不要再搜索")),
+                listOf(q, HistMsg("assistant", answer, replay = replay), HistMsg("user", "刚才搜索结果里第一条的网站标题是什么？不要再搜索")),
                 tools = tools, effort = s.effort, nativeSearch = true,
             ),
         )
+        val u = second.filterIsInstance<LlmEvent.Usage>().last()
+        println("turn2 $u")
+        // 上一轮搜到的全部内容都应当命中缓存
+        assertTrue("追问只命中了 ${u.cached}/${u.input}", u.cached >= u.input * 8 / 10)
         println("turn2: " + text(second).take(200))
         assertTrue(text(second).isNotBlank())
     }
@@ -137,7 +156,7 @@ class LiveDeepSeekTest {
         val q1 = HistMsg("user", long + "\n请用一句话回答：1+1 等于几？" + Prompts.sentAt(t0))
         fun usage(history: List<HistMsg>): LlmEvent.Usage {
             // 每次都重新生成系统提示词，和 App 一样；隔了几秒也必须一模一样
-            val sys = Prompts.system(s, "", emptyList(), tools, "DeepSeek 联网搜索")
+            val sys = Prompts.system(s, "", tools, "DeepSeek 联网搜索")
             return collect(LlmRequest(p, s.model, sys, history, tools = tools.map { it.spec() }, effort = s.effort, maxTokens = 64))
                 .filterIsInstance<LlmEvent.Usage>().last()
         }
@@ -146,5 +165,38 @@ class LiveDeepSeekTest {
         val u2 = usage(listOf(q1, HistMsg("assistant", "等于 2。"), HistMsg("user", "那 2+2 呢？" + Prompts.sentAt(t0 + 90_000))))
         println("turn1 $u1  turn2 $u2")
         assertTrue("第二条只命中了 ${u2.cached}/${u2.input}", u2.cached >= u1.input * 8 / 10)
+    }
+
+    /** 同一轮里先搜索再调用客户端工具，之后追问：每次请求都应当命中前面全部内容 */
+    @Test
+    fun toolRoundsAndFollowUpStayCached() {
+        assumeTrue(key.isNotBlank())
+        val p = Presets.providerTemplates().first { it.id == "deepseek" }.copy(apiKey = key)
+        val s = AppSettings(providers = listOf(p), providerId = p.id, model = "deepseek-flash", effort = Effort.HIGH)
+        val tools = ToolRegistry.enabled(s, false)
+        val sys = Prompts.system(s, "", tools, "DeepSeek 联网搜索")
+        val specs = tools.map { it.spec() }
+        val t0 = System.currentTimeMillis()
+        val q = HistMsg("user", "先联网搜索今天的科技新闻，搜到以后再调用获取时间工具，最后简短总结" + Prompts.sentAt(t0))
+        val (replay, _) = answer(LlmRequest(p, s.model, sys, listOf(q), tools = specs, effort = s.effort, nativeSearch = true, maxTokens = 4096))
+        Thread.sleep(5000)
+        val history = listOf(q, HistMsg("assistant", "x", replay = replay), HistMsg("user", "第一条再说详细点，不用搜索" + Prompts.sentAt(t0 + 60_000)))
+        val ev = collect(LlmRequest(p, s.model, sys, history, tools = specs, effort = s.effort, nativeSearch = true, maxTokens = 4096))
+        val u = ev.filterIsInstance<LlmEvent.Usage>().last()
+        println("follow-up $u " + text(ev).take(150))
+        assertTrue("追问只命中了 ${u.cached}/${u.input}", u.cached >= u.input * 8 / 10)
+    }
+
+    /** 记忆和日期挪到用户消息里之后，模型照样要知道 */
+    @Test
+    fun memoryAndDateInUserMessageAreUsed() {
+        assumeTrue(key.isNotBlank())
+        val p = Presets.providerTemplates().first { it.id == "deepseek" }.copy(apiKey = key)
+        val s = AppSettings(providers = listOf(p), providerId = p.id, model = "deepseek-flash", effort = Effort.OFF)
+        val at = 1_797_900_000_000L
+        val note = Prompts.memoryNotes(listOf(at), listOf(MemoryEntity(7, "用户叫小林，家里养了一只叫豆包的猫", 1)))[0]
+        val ev = collect(LlmRequest(p, s.model, Prompts.system(s, "", emptyList(), null), listOf(HistMsg("user", note + "我叫什么？今天是几月几号？" + Prompts.sentAt(at))), effort = s.effort))
+        println(text(ev))
+        assertTrue(text(ev).contains("小林") && text(ev).contains("12"))
     }
 }

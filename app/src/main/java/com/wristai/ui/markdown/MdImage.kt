@@ -47,6 +47,7 @@ import com.wristai.WristApp
 import com.wristai.agent.tools.FetchUrlTool
 import com.wristai.llm.Http
 import com.wristai.llm.awaitUse
+import com.wristai.llm.secure
 import com.wristai.ui.common.LocalOverlays
 import com.wristai.ui.common.LocalSettings
 import com.wristai.ui.theme.LocalPalette
@@ -162,9 +163,13 @@ object ImageLoader {
     private suspend fun download(start: HttpUrl): ByteArray {
         var url = start
         repeat(5) {
-            require(url.isHttps || url.scheme == "http") { "只支持 http/https 图片" }
+            url = url.secure()
             val host = url.host
-            require(withContext(Dispatchers.IO) { FetchUrlTool.isPublic(host) }) { "不加载内网地址的图片" }
+            when (withContext(Dispatchers.IO) { FetchUrlTool.hostKind(host) }) {
+                FetchUrlTool.HostKind.PRIVATE -> throw IllegalArgumentException("不加载内网地址的图片")
+                FetchUrlTool.HostKind.UNKNOWN -> throw IOException("域名解析失败：$host")
+                FetchUrlTool.HostKind.PUBLIC -> Unit
+            }
             val req = Request.Builder().url(url)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36")
                 .header("Accept", "image/webp,image/png,image/jpeg,image/*;q=0.8")

@@ -14,6 +14,7 @@ import com.wristai.llm.Http
 import com.wristai.voice.VoiceManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
 
 class WristApp : Application() {
@@ -51,7 +52,10 @@ class WristApp : Application() {
             }
 
             override fun onStart(owner: LifecycleOwner) {
-                if (stoppedAt != 0L && SystemClock.elapsedRealtime() - stoppedAt > 10_000) Http.resetConnections()
+                if (stoppedAt != 0L && SystemClock.elapsedRealtime() - stoppedAt > 10_000) {
+                    // 关闭 TLS 连接要写网络：在主线程上会抛 NetworkOnMainThreadException，只清掉第一条就中断
+                    appScope.launch(Dispatchers.IO) { Http.resetConnections() }
+                }
             }
         })
         runCatching {

@@ -7,8 +7,23 @@ import com.wristai.llm.HistMsg
 import com.wristai.llm.Http
 import com.wristai.llm.Source
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.JsonArray
 import java.security.MessageDigest
+
+/** 原样回传的总量上限（字节）：实测约 5.5 字节一个 token，另外手表每次请求都要把它们重新上传一遍 */
+internal fun replayBudget(compressAt: Int): Int = (compressAt * 3L).coerceIn(96L * 1024, MAX_REPLAY_BYTES.toLong()).toInt()
+internal const val MAX_REPLAY_BYTES = 384 * 1024
+
+/**
+ * 超出 [budget] 时要丢掉最早的几条（改用明文记录）。一次丢到只剩一半：
+ * 每丢一次，后面的缓存就全部失效一次，不能每轮都丢。最新一条总是留着。[sizes] 从旧到新。
+ */
+internal fun replayDrop(sizes: List<Int>, budget: Int): Int {
+    var total = sizes.sumOf { it.toLong() }
+    if (total <= budget) return 0
+    var n = 0
+    while (n < sizes.size - 1 && total > budget / 2) total -= sizes[n++]
+    return n
+}
 
 /** 仅允许同一服务商、端点和模型重放。绝不把地址、Key 或签名写到提示文本。 */
 internal fun replayScope(p: ProviderConfig, model: String): String? {
@@ -18,21 +33,10 @@ internal fun replayScope(p: ProviderConfig, model: String): String? {
 }
 
 internal data class StoredTools(val steps: List<Step>, val sources: List<Source>) {
-    fun history(text: String, reasoning: String, limit: Int, scope: String?): HistMsg {
-        val log = ToolLog.build(steps, sources, limit)
-        val replay = if (scope != null) steps.firstOrNull { it.replayScope == scope }?.replay else null
-        val rawSize = replay?.toString()?.toByteArray()?.size ?: 0
-        if (replay == null || rawSize > MAX_REPLAY_BYTES || rawSize + log.length > limit) {
-            return HistMsg("assistant", log + text, reasoning)
-        }
-        // 只有旧搜索时，原始块已包含结果，不再重复发送同一批摘要。
-        val compact = steps.all { it.kind == "think" || it.name == "native" } &&
-            steps.count { it.name == "native" } * 2 == replay.size
-        return HistMsg("assistant", log + text, reasoning, replay, if (compact) text else log + text)
-    }
+    /** 没有原始消息可回传时的后备：正文前面附上明文工具记录 */
+    fun history(text: String, reasoning: String, limit: Int) = HistMsg("assistant", ToolLog.build(steps, sources, limit) + text, reasoning)
 
     companion object {
-        const val MAX_REPLAY_BYTES = 32 * 1024
         private const val STEP_LIMIT = 192 * 1024
         private const val SOURCE_LIMIT = 64 * 1024
         private val stepList = ListSerializer(Step.serializer())
@@ -44,20 +48,20 @@ internal data class StoredTools(val steps: List<Step>, val sources: List<Source>
         )
 
         /** 预算按序列化后的字符数计，UTF-8 最多约 768 KiB。始终保留合法 JSON。 */
-        fun encodeSteps(steps: List<Step>, replay: JsonArray?, scope: String?): String {
+        fun encodeSteps(steps: List<Step>): String {
             if (steps.isEmpty()) return ""
             var left = STEP_LIMIT
             val trimmed = steps.map { step ->
                 val result = step.result.take(left)
                 left -= result.length
                 step.copy(result = result)
-            }.toMutableList()
-            if (replay != null && scope != null) {
-                trimmed[0] = trimmed[0].copy(replay = replay, replayScope = scope)
             }
-            val full = Http.json.encodeToString(stepList, trimmed)
-            if (full.length <= STEP_LIMIT) return full
-            val brief = Http.json.encodeToString(stepList, trimmed.map { it.copy(result = "", replay = null, replayScope = null) })
+            // JSON 转义会让长度超出预算：逐级缩短每步的结果，而不是一超就把全部结果丢光
+            for (cap in intArrayOf(Int.MAX_VALUE, 24_000, 12_000, 6_000, 2_000)) {
+                val json = Http.json.encodeToString(stepList, trimmed.map { it.copy(result = it.result.take(cap)) })
+                if (json.length <= STEP_LIMIT) return json
+            }
+            val brief = Http.json.encodeToString(stepList, trimmed.map { it.copy(result = "") })
             return brief.takeIf { it.length <= STEP_LIMIT }.orEmpty()
         }
 

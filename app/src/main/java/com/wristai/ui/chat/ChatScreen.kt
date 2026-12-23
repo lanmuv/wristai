@@ -48,9 +48,11 @@ import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.Text
 import com.wristai.WristApp
+import com.wristai.agent.searchAccess
 import com.wristai.data.db.MessageEntity
 import com.wristai.llm.Caps
 import com.wristai.llm.Http
+import com.wristai.search.SearchClient
 import com.wristai.ui.Actions
 import com.wristai.ui.LocalPermissions
 import com.wristai.ui.common.LocalOverlays
@@ -231,7 +233,8 @@ fun ChatScreen(active: Boolean) {
                     title = session?.title ?: "新对话",
                     model = s.model,
                     effort = s.effort.label,
-                    search = s.provider?.let { Caps.nativeSearch(it) } == true && s.search.mode.name != "OFF",
+                    search = searchAccess(s.search.mode, s.provider?.let { Caps.nativeSearch(it) } == true, SearchClient.configured(s))
+                        .let { it.native || it.client },
                 ) { QuickSwitch.open(overlays, s) }
             }
         }

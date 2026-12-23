@@ -7,6 +7,7 @@ import com.wristai.llm.LlmException
 import com.wristai.llm.int
 import com.wristai.llm.obj
 import com.wristai.llm.parseObj
+import com.wristai.llm.secure
 import com.wristai.llm.str
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -143,7 +145,9 @@ object TtsEngines {
             parseObj(r.body?.string().orEmpty())?.obj("output")?.obj("audio")?.str("url")
                 ?: throw LlmException("百炼没有返回音频")
         }
-        return call(Request.Builder().url(url).build()) { r ->
+        // 返回的音频地址是 http://，系统禁止明文请求
+        val audio = url.toHttpUrlOrNull()?.secure() ?: throw LlmException("百炼返回的音频地址无效")
+        return call(Request.Builder().url(audio).build()) { r ->
             if (!r.isSuccessful) throw Http.errorOf(r)
             AudioClip(r.body!!.bytes(), AudioClip.Format.WAV)
         }

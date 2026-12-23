@@ -7,10 +7,10 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
-/** text 始终含纯文本后备。仅同一 DeepSeek 端点的最近一条回答可另带原生搜索块。 */
+/** text 始终含纯文本后备。[replay] 是这条回答当时的原始消息（协议原生格式），有它就逐字回传、不用 text。 */
 data class HistMsg(
     val role: String, val text: String, val reasoning: String = "",
-    val replay: JsonArray? = null, val replayText: String = text,
+    val replay: JsonArray? = null,
 )
 
 /** 本轮工具循环中产生的条目，原样回传给同一个协议 */
@@ -36,6 +36,8 @@ data class LlmRequest(
     val nativeSearch: Boolean = false,
     val maxTokens: Int = 4096,
     val legacyWeb: Boolean = false,
+    /** 非空：最后一轮。工具定义照常发送但禁止再调用，这句话附在工具结果后面（Claude：system 和 tools 一改，已签名的思考块就会被拒收） */
+    val finalNote: String = "",
 )
 
 @Serializable
@@ -72,7 +74,6 @@ sealed interface LlmEvent {
     /** 本次请求结束：raw 为协议原生的 assistant 内容，供工具循环回传 */
     data class Completed(
         val raw: JsonElement, val stopReason: String,
-        val replay: JsonArray? = null,
         val searchFailed: Boolean = false,
     ) : LlmEvent
 }

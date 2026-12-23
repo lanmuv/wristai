@@ -79,7 +79,9 @@ object MdParser {
     private val rule = Regex("^\\s{0,3}([-*_])(\\s*\\1){2,}\\s*$")
     private val setext1 = Regex("^\\s{0,3}=+\\s*$")
     private val setext2 = Regex("^\\s{0,3}-+\\s*$")
-    private val tableSep = Regex("^\\s*\\|?\\s*:?-{2,}:?\\s*(\\|\\s*:?-{2,}:?\\s*)*\\|?\\s*$")
+    private val tableSep = Regex("^\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)*\\|?\\s*$")
+    /** 标题结尾的 # 前面要有空格才是标记（「# C#」里的不是） */
+    private val headingTail = Regex("(^|\\s+)#+$")
 
     /** ![alt](url "title")；url 可以用尖括号包起来 */
     val image = Regex("!\\[([^\\]\\n]*)]\\(\\s*<?([^)\\s>]+)>?(?:\\s+\"[^\"]*\")?\\s*\\)")
@@ -128,20 +130,19 @@ object MdParser {
                 trimmed.startsWith("$$") || trimmed.startsWith("\\[") -> {
                     flushPara()
                     val close = if (trimmed.startsWith("$$")) "$$" else "\\]"
-                    val first = trimmed.drop(2)
                     val tex = StringBuilder()
-                    if (first.trimEnd().endsWith(close)) {
-                        tex.append(first.trimEnd().dropLast(2))
-                    } else {
-                        tex.append(first)
-                        i++
-                        while (i < lines.size && !lines[i].trimEnd().endsWith(close)) {
-                            tex.append('\n').append(lines[i])
-                            i++
-                        }
-                        if (i < lines.size) tex.append('\n').append(lines[i].trimEnd().dropLast(2))
+                    var part = trimmed.drop(2)
+                    var end = part.indexOf(close)
+                    while (end < 0 && i + 1 < lines.size) {
+                        tex.append(part).append('\n')
+                        part = lines[++i]
+                        end = part.indexOf(close)
                     }
+                    tex.append(if (end < 0) part else part.substring(0, end))
                     if (tex.isNotBlank()) out += MdBlock.Math(tex.toString().trim())
+                    // 结束标记后面还有文字（「$$x$$ 其中…」）：接着当正文，不能让公式把后面整篇都吞掉。只剩句号就不单独占一行了
+                    val rest = if (end < 0) "" else part.substring(end + 2).trim()
+                    if (rest.any { it !in "。.，,；;" }) para.append(rest)
                 }
                 line.isBlank() -> flushPara()
                 // Setext 标题：上一行文字 + 下一行 === / ---
@@ -156,7 +157,7 @@ object MdParser {
                 heading.matches(trimmed) -> {
                     flushPara()
                     val m = heading.find(trimmed)!!
-                    out += MdBlock.Heading(m.groupValues[1].length, m.groupValues[2].trim().trimEnd('#').trim())
+                    out += MdBlock.Heading(m.groupValues[1].length, m.groupValues[2].trim().replace(headingTail, ""))
                 }
                 rule.matches(line) -> {
                     flushPara()

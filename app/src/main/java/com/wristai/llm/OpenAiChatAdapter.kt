@@ -172,7 +172,8 @@ object OpenAiChatAdapter : ProtocolAdapter {
                 if (i > 0 || c > 0) out += LlmEvent.Usage(i, c, hit)
             }
             val choice = o.arr("choices")?.objects()?.firstOrNull() ?: return out
-            choice.str("finish_reason")?.let { finish = it }
+            // 有的中转每个分片都带空的 finish_reason
+            choice.str("finish_reason")?.takeIf { it.isNotBlank() }?.let { finish = it }
             val delta = choice.obj("delta") ?: choice.obj("message") ?: return out
 
             (delta.str("reasoning_content") ?: delta.str("reasoning"))?.takeIf { it.isNotEmpty() }?.let {

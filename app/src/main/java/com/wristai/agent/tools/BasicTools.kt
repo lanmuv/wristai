@@ -154,7 +154,7 @@ object MemorySaveTool : AgentTool {
 object MemoryForgetTool : AgentTool {
     override val name = "memory_delete"
     override val label = "忘记"
-    override val description = "删除一条过时或错误的长期记忆。编号见系统提示里的记忆列表。"
+    override val description = "删除一条过时或错误的长期记忆。编号见用户消息开头的【长期记忆】。"
     override val parameters = schema(Triple("id", "number", "记忆编号"))
 
     override suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput {

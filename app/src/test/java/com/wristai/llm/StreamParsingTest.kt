@@ -103,8 +103,9 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}""",
         val done = events.last() as LlmEvent.Completed
         assertEquals("tool_use", done.stopReason)
         val blocks = (done.raw as JsonArray).map { (it as JsonObject).str("type") }
-        // DeepSeek 不回传服务端搜索块；thinking 必须带签名
-        assertEquals(listOf("thinking", "text", "tool_use"), blocks)
+        // 全部原样回传：少了搜索块，模型下一次请求就看不到结果，缓存也断了；thinking 必须带签名
+        assertEquals(listOf("thinking", "server_tool_use", "web_search_tool_result", "text", "tool_use"), blocks)
+        assertEquals("杭州天气", (done.raw[1] as JsonObject).obj("input")!!.str("query"))
         assertEquals("SIG", (done.raw[0] as JsonObject).str("signature"))
 
         // 请求体：DeepSeek 原生搜索 + 思考预算

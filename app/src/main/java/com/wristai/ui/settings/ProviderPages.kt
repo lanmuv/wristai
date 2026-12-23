@@ -17,6 +17,7 @@ import com.wristai.data.settings.Vendor
 import com.wristai.llm.Caps
 import com.wristai.llm.HistMsg
 import com.wristai.llm.LlmClient
+import com.wristai.llm.LlmException
 import com.wristai.llm.LlmRequest
 import com.wristai.ui.Actions
 import com.wristai.ui.common.ActionButton
@@ -222,11 +223,15 @@ fun ProviderEditPage(overlays: Overlays, id: String) {
                     val t0 = System.currentTimeMillis()
                     runCatching {
                         LlmClient.complete(
-                            LlmRequest(p, model, "只回复两个字：成功", listOf(HistMsg("user", "测试")), maxTokens = 32,
+                            LlmRequest(p, model, "只回复两个字：成功", listOf(HistMsg("user", "测试")), maxTokens = 512,
                                 effort = if (p.vendor == Vendor.DEEPSEEK) Effort.OFF else Effort.DEFAULT),
                         )
                     }.onSuccess { r -> notify("✓ ${System.currentTimeMillis() - t0}ms：${r.take(30)}") }
-                        .onFailure { e -> notify("✗ ${e.message}") }
+                        .onFailure { e ->
+                            // 思考模型可能把这点额度都用来思考：能走到长度上限，说明连接、Key 和模型名都没问题
+                            if (e is LlmException && e.truncated) notify("✓ ${System.currentTimeMillis() - t0}ms：连接正常")
+                            else notify("✗ ${e.message}")
+                        }
                     testing = false
                 }
             }

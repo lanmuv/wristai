@@ -2,6 +2,7 @@ package com.wristai.data.db
 
 import androidx.room.Dao
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
@@ -93,8 +94,9 @@ interface MessageDao {
         "FROM messages WHERE " + HISTORY_FILTER + " ORDER BY id DESC LIMIT :limit")
     suspend fun recent(sid: Long, upTo: Long, limit: Int, withReasoning: Boolean): List<MessageEntity>
 
-    @Query("SELECT COALESCE(SUM(length(content) + length(steps) + length(sources)), 0) FROM messages WHERE " + HISTORY_FILTER)
-    suspend fun contextChars(sid: Long, upTo: Long): Long
+    /** 历史大约会占多少字；每条的工具数据最多按 [toolCap] 字算（实际回传时有同样的上限） */
+    @Query("SELECT COALESCE(SUM(length(content) + MIN(length(steps) + length(sources), :toolCap)), 0) FROM messages WHERE " + HISTORY_FILTER)
+    suspend fun contextChars(sid: Long, upTo: Long, toolCap: Int): Long
 
     @Query("SELECT id FROM messages WHERE " + HISTORY_FILTER + " ORDER BY id")
     suspend fun historyIds(sid: Long, upTo: Long): List<Long>
@@ -113,8 +115,19 @@ interface MessageDao {
     @Query("SELECT id, role, content, reasoning, createdAt FROM messages WHERE sessionId = :sid ORDER BY id")
     suspend fun exportRows(sid: Long): List<ExportRow>
 
-    @Query("SELECT * FROM messages WHERE sessionId = :sid ORDER BY id")
-    suspend fun list(sid: Long): List<MessageEntity>
+    /** 把会话里 id <= upTo 的消息（不含生成中的）复制到另一个会话，顺序不变 */
+    @Query("""INSERT INTO messages (sessionId, role, content, reasoning, reasoningMs, steps, sources, status, error, model,
+        inputTokens, outputTokens, createdAt, durationMs, cachedTokens, contextTokens, requests)
+        SELECT :target, role, content, reasoning, reasoningMs, steps, sources, status, error, model,
+        inputTokens, outputTokens, createdAt, durationMs, cachedTokens, contextTokens, requests
+        FROM messages WHERE sessionId = :sid AND id <= :upTo AND status != 1 ORDER BY id""")
+    suspend fun copyTo(sid: Long, target: Long, upTo: Long)
+
+    @Query("SELECT COUNT(*) FROM messages WHERE sessionId = :sid AND id <= :upTo AND status != 1")
+    suspend fun countUpTo(sid: Long, upTo: Long): Int
+
+    @Query("SELECT id FROM messages WHERE sessionId = :sid ORDER BY id LIMIT 1 OFFSET :index")
+    suspend fun nthId(sid: Long, index: Int): Long?
 
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun get(id: Long): MessageEntity?
@@ -149,6 +162,33 @@ interface MessageDao {
 
     @Query("SELECT COUNT(*) FROM messages WHERE sessionId = :sid")
     suspend fun count(sid: Long): Int
+}
+
+data class ReplaySize(val messageId: Long, val bytes: Int)
+
+@Dao
+interface ReplayDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun put(r: ReplayEntity)
+
+    @Query("SELECT messageId, bytes FROM replays WHERE scope = :scope AND messageId IN (SELECT id FROM messages WHERE sessionId = :sid) ORDER BY messageId")
+    suspend fun sizes(sid: Long, scope: String): List<ReplaySize>
+
+    @Query("SELECT data FROM replays WHERE messageId = :id")
+    suspend fun data(id: Long): String?
+
+    @Query("SELECT messageId FROM replays WHERE messageId <= :upTo AND messageId IN (SELECT id FROM messages WHERE sessionId = :sid)")
+    suspend fun idsUpTo(sid: Long, upTo: Long): List<Long>
+
+    @Query("INSERT OR REPLACE INTO replays (messageId, scope, data, bytes) SELECT :to, scope, data, bytes FROM replays WHERE messageId = :from")
+    suspend fun copy(from: Long, to: Long)
+
+    @Query("DELETE FROM replays WHERE messageId <= :upTo AND messageId IN (SELECT id FROM messages WHERE sessionId = :sid)")
+    suspend fun deleteUpTo(sid: Long, upTo: Long)
+
+    /** 服务端缓存最多留几天，太旧的不再占空间 */
+    @Query("DELETE FROM replays WHERE messageId IN (SELECT id FROM messages WHERE createdAt < :before)")
+    suspend fun deleteBefore(before: Long)
 }
 
 @Dao

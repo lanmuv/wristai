@@ -88,7 +88,7 @@ fun AssistantMessage(
                 val tools = StoredTools.decode(row.steps, row.sources)
                 // 展示只要预览，不在组合树里保留工具全文和签名。
                 row.reasoning to StoredTools(
-                    tools.steps.map { it.copy(result = "", replay = null, replayScope = null) },
+                    tools.steps.map { it.copy(result = "") },
                     tools.sources.map { it.copy(snippet = "", cited = "") },
                 )
             }
