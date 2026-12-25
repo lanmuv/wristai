@@ -9,6 +9,7 @@ import android.os.SystemClock
 import com.wristai.data.settings.AppSettings
 import com.wristai.data.settings.SearchEngine
 import com.wristai.llm.Http
+import com.wristai.llm.LlmException
 import com.wristai.llm.awaitUse
 import com.wristai.llm.Source
 import com.wristai.llm.arr
@@ -18,6 +19,7 @@ import com.wristai.llm.parseObj
 import com.wristai.llm.secure
 import com.wristai.llm.str
 import com.wristai.search.SearchClient
+import com.wristai.web.WebEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -42,7 +44,9 @@ object FetchUrlTool : AgentTool {
         "用于阅读搜索结果、新闻、文档详情，或从网页里找图片地址。只支持 http/https 公网地址；国内无法访问的网站（维基百科、谷歌等）会超时，不要尝试。" +
         "需要搜索时用联网搜索工具，不要用它打开百度、必应、搜狗等搜索结果页。"
     override val parameters = schema(Triple("url", "string", "网页地址"))
-    override val timeoutMs = 60_000L
+
+    /** 装了网页内核时多留出渲染的时间 */
+    override val timeoutMs get() = if (WebEngine.isReady()) 60_000L + RENDER_MS else 60_000L
 
     private const val MAX_BYTES = 4_000_000L
     private const val MAX_CHARS = 30_000
@@ -53,6 +57,22 @@ object FetchUrlTool : AgentTool {
     /** 单个服务端抓取最多等多久；所有服务端抓取加起来最多多久（剩下的时间留给本地抓取） */
     private const val REMOTE_EACH_MS = 15_000L
     private const val REMOTE_TOTAL_MS = 32_000L
+    /** 网页内核渲染最多等多久（手表上冷启动内核就要好几秒） */
+    private const val RENDER_MS = 45_000L
+    /** 正文少于这么多字，又带脚本的网页，多半要运行脚本才有内容 */
+    private const val SHELL_CHARS = 200
+    /** 常见的反爬状态码：返回一段脚本，浏览器运行后才给真正的网页 */
+    private val CHALLENGE_CODES = setOf(403, 412, 503, 521)
+    /**
+     * 渲染后取源码：正文够长，并且连续两次长度不变才算加载好；一直很短就等十来次后有什么交什么。
+     * 返回 null 表示还没好，内核过一会儿再执行一次。
+     */
+    private const val RENDER_JS = """(function(){
+var b=document.body;if(!b)return null;
+var s=window.__wristai||(window.__wristai={n:0,len:-1});
+var len=(b.innerText||'').trim().length;s.n++;
+if((len>=$SHELL_CHARS&&len===s.len)||s.n>=12)return document.documentElement.outerHTML.slice(0,2000000);
+s.len=len;return null;})()"""
 
     /** 服务端抓取：名字 + 抓取函数（拿不到正文返回 null） */
     private class Reader(val name: String, val read: suspend (String) -> ToolOutput?)
@@ -115,38 +135,65 @@ object FetchUrlTool : AgentTool {
             val (next, out) = Http.noRedirect.newCall(req).awaitUse { resp ->
                 if (resp.isRedirect) {
                     val loc = resp.header("Location")?.let { current.resolve(it) }
-                    loc to if (loc == null) ToolOutput("重定向地址无效", isError = true) else null
+                    loc to if (loc == null) Local(ToolOutput("重定向地址无效", isError = true)) else null
                 } else {
                     null to read(resp, current.toString(), current.host)
                 }
             }
-            if (out != null) return out
+            if (out != null) return if (out.needsScript) rendered(current, out.output) else out.output
             url = next ?: return ToolOutput("重定向地址无效", isError = true)
         }
         return ToolOutput("重定向次数过多", isError = true)
     }
 
-    private fun read(resp: okhttp3.Response, url: String, host: String): ToolOutput {
-        if (!resp.isSuccessful) return ToolOutput("HTTP ${resp.code}", isError = true, summary = "HTTP ${resp.code}")
-        val body = resp.body ?: return ToolOutput("空响应", isError = true)
+    /** 本地抓取的结果。needsScript：看起来要运行网页脚本才有正文 */
+    private class Local(val output: ToolOutput, val needsScript: Boolean = false)
+
+    /** 用网页内核打开再读一遍。没装内核、失败，或者读到的并不更多时，仍用原来的结果 [plain] */
+    private suspend fun rendered(url: HttpUrl, plain: ToolOutput): ToolOutput {
+        if (!WebEngine.isReady()) return plain
+        return try {
+            val r = WebEngine.render(url.toString(), RENDER_JS, maxWaitMs = 8_000, timeoutMs = RENDER_MS)
+            val final = r.url.toHttpUrlOrNull() ?: url
+            val page = withContext(Dispatchers.Default) { parse(r.body.toByteArray(), final.toString(), "UTF-8") }
+            // 原来是 HTTP 错误的，渲染后还很短多半仍是报错或验证页
+            val better = if (plain.isError) page.chars >= SHELL_CHARS else page.text.length > plain.content.length
+            if (!better) plain else textOutput(page.text, final.toString(), final.host, " · 网页内核")
+        } catch (e: LlmException) {
+            android.util.Log.w("WristAI", "网页内核读取失败：${e.message}")
+            plain
+        }
+    }
+
+    private fun read(resp: okhttp3.Response, url: String, host: String): Local {
+        val html = resp.body?.contentType()?.subtype?.contains("html") == true
+        if (!resp.isSuccessful) {
+            return Local(ToolOutput("HTTP ${resp.code}", isError = true, summary = "HTTP ${resp.code}"), html && resp.code in CHALLENGE_CODES)
+        }
+        val body = resp.body ?: return Local(ToolOutput("空响应", isError = true))
         val type = body.contentType()?.toString().orEmpty()
         if (type.startsWith("image/")) {
-            return ToolOutput("这个地址本身就是图片，可以直接用 ![图片]($url) 展示", summary = "图片")
+            return Local(ToolOutput("这个地址本身就是图片，可以直接用 ![图片]($url) 展示", summary = "图片"))
         }
-        if (type.startsWith("audio/") || type.startsWith("video/") || type.startsWith("font/")) return notText(type)
+        if (type.startsWith("audio/") || type.startsWith("video/") || type.startsWith("font/")) return Local(notText(type))
         val source = body.source()
         source.request(MAX_BYTES)
         val bytes = source.buffer.let { b -> b.readByteArray(minOf(b.size, MAX_BYTES)) }
-        if (looksBinary(type, bytes)) return notText(type)
+        if (looksBinary(type, bytes)) return Local(notText(type))
         // 响应头里声明的编码优先（很多 GBK 网站只写在响应头里）
         val charset = body.contentType()?.charset()
-        val text = if (type.contains("html") || type.isEmpty()) extract(bytes, url, charset?.name()) else bytes.toString(charset ?: Charsets.UTF_8)
-        return ToolOutput(
-            text.take(MAX_CHARS) + if (text.length > MAX_CHARS) "\n…（已截断）" else "",
-            summary = "${text.length} 字",
-            sources = listOf(Source(host, url)),
-        )
+        if (type.contains("html") || type.isEmpty()) {
+            val page = parse(bytes, url, charset?.name())
+            return Local(textOutput(page.text, url, host), page.needsScript)
+        }
+        return Local(textOutput(bytes.toString(charset ?: Charsets.UTF_8), url, host))
     }
+
+    private fun textOutput(text: String, url: String, host: String, via: String = "") = ToolOutput(
+        text.take(MAX_CHARS) + if (text.length > MAX_CHARS) "\n…（已截断）" else "",
+        summary = "${text.length} 字$via",
+        sources = listOf(Source(host, url)),
+    )
 
     /** DeepSeek Fetch API：服务端抓取并转成 Markdown（含图片链接）。拿不到正文时返回 null，交给下一个 */
     private suspend fun deepseekFetch(url: String, key: String): ToolOutput? {
@@ -232,10 +279,16 @@ object FetchUrlTool : AgentTool {
         return !type.startsWith("text/") && (0 until minOf(bytes.size, 1024)).any { bytes[it] == 0.toByte() }
     }
 
-    internal fun extract(bytes: ByteArray, baseUrl: String, charset: String? = null): String {
+    /** chars：正文字数，不含标题和图片列表 */
+    internal class Parsed(val text: String, val chars: Int, val needsScript: Boolean)
+
+    internal fun extract(bytes: ByteArray, baseUrl: String, charset: String? = null): String = parse(bytes, baseUrl, charset).text
+
+    internal fun parse(bytes: ByteArray, baseUrl: String, charset: String? = null): Parsed {
         val doc = Jsoup.parse(bytes.inputStream(), charset, baseUrl)
+        val scripted = doc.selectFirst("script") != null
         doc.select("script, style, noscript, iframe, svg, nav, footer, header, aside, form, button").remove()
-        val root = doc.selectFirst("article") ?: doc.selectFirst("main") ?: doc.body() ?: return doc.text()
+        val root = doc.selectFirst("article") ?: doc.selectFirst("main") ?: doc.body() ?: return Parsed(doc.text(), 0, scripted)
         val lines = LinkedHashSet<String>()
         root.select("h1, h2, h3, h4, p, li, pre, blockquote, td").forEach { e ->
             val t = e.text().trim()
@@ -256,7 +309,7 @@ object FetchUrlTool : AgentTool {
             .distinctBy { it.second }
             .take(8)
             .toList()
-        return buildString {
+        val text = buildString {
             if (title.isNotEmpty()) append("标题：").append(title).append("\n\n")
             append(body)
             if (images.isNotEmpty()) {
@@ -264,6 +317,7 @@ object FetchUrlTool : AgentTool {
                 images.forEach { (alt, src) -> append("- ").append(alt.ifBlank { "图片" }).append("：").append(src).append('\n') }
             }
         }
+        return Parsed(text, body.length, scripted && body.length < SHELL_CHARS)
     }
 
     /** UNKNOWN：域名解析失败 */

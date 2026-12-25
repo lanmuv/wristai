@@ -7,9 +7,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.material.PositionIndicator
@@ -25,6 +28,7 @@ import com.wristai.ui.common.PageTitle
 import com.wristai.ui.common.WIcons
 import com.wristai.ui.common.crownScroll
 import com.wristai.voice.VoicePlatforms
+import com.wristai.web.WebEngine
 
 /** 设置首页（聊天页左滑进入），各项点进去是全屏二级页 */
 @Composable
@@ -34,6 +38,12 @@ fun SettingsScreen(active: Boolean) {
     val overlays = LocalOverlays.current
     val memCount by remember { app.db.memories().observeAll() }.collectAsState(emptyList())
     val state = rememberScalingLazyListState(initialCenterItemIndex = 0)
+    // 从系统的安装、卸载页面回来时更新
+    var engineReady by remember { mutableStateOf(WebEngine.isReady()) }
+    LifecycleResumeEffect(Unit) {
+        engineReady = WebEngine.isReady()
+        onPauseOrDispose {}
+    }
 
     Box(Modifier.fillMaxSize()) {
         ScalingLazyColumn(
@@ -69,6 +79,9 @@ fun SettingsScreen(active: Boolean) {
                 val a = s.agent
                 val on = listOf(a.followUps, a.compress, a.memory, a.runJs, a.fetchUrl, a.time, a.weather, a.device, a.askUser, a.calendar).count { it }
                 ItemCard("Agent 功能", "已开启 $on 项", icon = WIcons.Bolt) { overlays.push { AgentPage(overlays) } }
+            }
+            item {
+                ItemCard("网页内核", if (engineReady) "已安装，可打开链接" else "未安装", icon = WIcons.Globe) { overlays.push { WebEnginePage(overlays) } }
             }
             item {
                 ItemCard("长期记忆", "${memCount.size} 条", icon = WIcons.Brain) { overlays.push { MemoryPage(overlays) } }

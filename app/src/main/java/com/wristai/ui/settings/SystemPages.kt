@@ -1,6 +1,7 @@
 package com.wristai.ui.settings
 
 import android.Manifest
+import android.app.Activity
 import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -300,7 +301,7 @@ fun AboutPage(overlays: Overlays) {
                                     scope.launch {
                                         runCatching { Updater.download(ctx, info) { pct -> status = "下载 $pct%" } }
                                             .onSuccess { f ->
-                                                if (!Updater.install(ctx, f)) notify("请允许「安装未知应用」后再点一次")
+                                                if (!Updater.install(ctx as Activity, f)) notify("请允许「安装未知应用」后再点一次")
                                             }
                                             .onFailure { notify("更新失败：${it.message}") }
                                         busy = false

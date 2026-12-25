@@ -46,6 +46,15 @@ class WebToolsTest {
         assertTrue(FetchUrlTool.extract(html, "https://a.com/", "GBK").contains("简体中文内容"))
     }
 
+    /** 空壳网页才交给网页内核：短但完整的静态网页、内容够长的网页都不用 */
+    @Test fun recognisesPagesThatNeedScripts() {
+        fun page(body: String) = FetchUrlTool.parse("<html><head><title>应用</title></head><body>$body</body></html>".toByteArray(), "https://a.com/", "UTF-8")
+        assertTrue(page("<div id=app></div><script src=/a.js></script>").needsScript)
+        assertTrue(page("<noscript>请开启 JavaScript</noscript><div id=root>加载中</div><script>run()</script>").needsScript)
+        assertFalse(page("<p>很短的静态网页</p>").needsScript)
+        assertFalse(page("<p>${"正文".repeat(150)}</p><script>track()</script>").needsScript)
+    }
+
     /** 第一个引擎连上了但不返回：到时间就换下一个，而不是把整个工具的时间耗光 */
     @Test fun hangingEngineFallsThroughToNext() {
         val server = MockWebServer().apply { start() }

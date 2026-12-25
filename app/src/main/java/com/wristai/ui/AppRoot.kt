@@ -1,5 +1,6 @@
 package com.wristai.ui
 
+import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -28,12 +29,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.TimeText
 import com.wristai.WristApp
+import com.wristai.llm.LlmException
 import com.wristai.ui.chat.ChatScreen
 import com.wristai.ui.common.LocalOverlays
 import com.wristai.ui.common.LocalSettings
@@ -43,6 +48,7 @@ import com.wristai.ui.sessions.SessionsScreen
 import com.wristai.ui.settings.SettingsScreen
 import com.wristai.ui.theme.WristTheme
 import com.wristai.ui.voice.VoiceOverlay
+import com.wristai.web.WebEngine
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -63,6 +69,7 @@ fun AppRoot(permissions: Permissions) {
             LocalSettings provides settings,
             LocalOverlays provides overlays,
             LocalPermissions provides permissions,
+            LocalUriHandler provides rememberLinks(),
         ) {
             val pager = rememberPagerState(initialPage = 1) { 3 }
             val scope = rememberCoroutineScope()
@@ -109,6 +116,29 @@ fun AppRoot(permissions: Permissions) {
                 if (settings.voice.autoListen) {
                     delay(400)
                     Actions.voiceAsk(overlays, permissions)
+                }
+            }
+        }
+    }
+}
+
+/** 点回答和来源里的链接：装了网页内核就在手表上打开，否则和以前一样交给系统 */
+@Composable
+private fun rememberLinks(): UriHandler {
+    val activity = LocalContext.current as Activity
+    val system = LocalUriHandler.current
+    return remember(activity, system) {
+        object : UriHandler {
+            override fun openUri(uri: String) {
+                if (!WebEngine.isReady()) return system.openUri(uri)
+                val app = WristApp.instance
+                app.engine.notify("正在打开网页…")
+                app.appScope.launch {
+                    try {
+                        WebEngine.browse(activity, uri)
+                    } catch (e: LlmException) {
+                        app.engine.notify(e.message ?: "网页打不开")
+                    }
                 }
             }
         }

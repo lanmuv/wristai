@@ -4,7 +4,9 @@
 
 ## 安装
 
-手表浏览器打开 <https://mumu.cn-nb2.rains3.com/wristai/latest.apk> 下载安装；之后可在 设置 → 关于与更新 里一键更新。
+手表浏览器打开 <https://mumu.cn-nb2.rains3.com/wristai/latest.apk> 下载安装；之后可在 设置 → 关于与更新 里一键更新。安装包也在 [Releases](https://github.com/lanmuv/wristai/releases)。
+
+需要自备至少一家模型厂商的 API Key，在 设置 里填写；Key 只存在手表上，请求直接发给对应厂商。
 
 ## 操作
 
@@ -22,14 +24,20 @@
 | 搜索 | 原生搜索（DeepSeek、通义、Kimi、智谱、方舟、OpenAI、Claude、Gemini、OpenRouter）+ 第三方（博查、Tavily、Exa、Jina、SearXNG），自动降级 |
 | Agent | 追问建议、自动标题、上下文压缩、长期记忆（含自动提取）、QuickJS、读网页、时间/农历、天气、设备状态、主动提问、日历提醒；均可开关 |
 | 语音 | 识别：硅基流动、百炼、豆包、讯飞（流式）、腾讯云、百度、智谱、OpenAI 兼容、系统；朗读：以上 + MiniMax、系统 |
+| 网页内核 | 手表没有 WebView，可在 设置 → 网页内核 另外安装[腕上浏览器](https://github.com/lanmuv/watch-web)：点链接直接在手表上看网页，读网页工具能读要运行脚本的页面；只能访问公网，不装则一切照旧 |
 | 其他 | 6 套主题、字号、表冠灵敏度、后台继续生成（前台服务，结束即停）、设置/会话导入导出、App 内更新 |
 
 ## 开发
 
-```
-scripts/remote.sh assembleRelease        # 同步到构建服务器并编译
-scripts/remote.sh :app:testReleaseUnitTest
-# 在构建服务器上：sh scripts/release.sh "更新说明"   上传到 S3
+```sh
+./gradlew assembleRelease           # 没有正式密钥时用 debug 签名
+./gradlew :app:testReleaseUnitTest
 ```
 
-版本号在 `version.properties`。签名密钥和 S3 凭据只存在构建服务器上，不进仓库。
+需要 JDK 17、Android SDK 35、NDK 28.2 和 CMake。版本号在 `version.properties`。debug 签名的包不能覆盖安装正式版，也用不了「腕上浏览器」（它按签名核对调用方）。
+
+`scripts/` 里的脚本依赖作者自己的构建服务器：`remote.sh` 同步源码并编译，`release.sh` 上传到对象存储。签名密钥和存储凭据只在那台服务器上，不进仓库。
+
+## 许可证
+
+[GPL-3.0](LICENSE)。`app/src/main/cpp/quickjs` 是 [QuickJS](https://bellard.org/quickjs/)，按它自己的 [MIT 许可证](app/src/main/cpp/quickjs/LICENSE) 使用。

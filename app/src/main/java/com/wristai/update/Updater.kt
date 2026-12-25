@@ -1,5 +1,6 @@
 package com.wristai.update
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -97,22 +98,24 @@ object Updater {
         file
     }
 
-    /** 调起系统安装器；没有「安装未知应用」权限时先跳到授权页 */
-    fun install(ctx: Context, file: File): Boolean {
-        if (!ctx.packageManager.canRequestPackageInstalls()) {
-            runCatching {
-                ctx.startActivity(
-                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${ctx.packageName}"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+    /**
+     * 调起系统安装器；没有「安装未知应用」权限时先跳到授权页并返回 false。
+     * 有的手表没有授权页，直接交给安装器，由它自己询问。都在本应用的任务里打开，按返回能回来。
+     */
+    fun install(activity: Activity, file: File): Boolean {
+        if (!activity.packageManager.canRequestPackageInstalls()) {
+            val asked = runCatching {
+                activity.startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")),
                 )
-            }
-            return false
+            }.isSuccess
+            if (asked) return false
         }
-        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
-        ctx.startActivity(
+        val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.files", file)
+        activity.startActivity(
             Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, "application/vnd.android.package-archive")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
         )
         return true
     }

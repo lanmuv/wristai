@@ -30,6 +30,8 @@ android {
         versionCode = versionProps.getProperty("versionCode").toInt()
         versionName = versionProps.getProperty("versionName")
         buildConfigField("String", "UPDATE_BASE", "\"https://mumu.cn-nb2.rains3.com/wristai/\"")
+        // 网页内核「腕上浏览器」的下载目录
+        buildConfigField("String", "ENGINE_BASE", "\"https://mumu.cn-nb2.rains3.com/wristweb/\"")
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=none") }
@@ -105,6 +107,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jsoup:jsoup:1.18.3")
+    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
