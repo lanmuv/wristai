@@ -1,5 +1,6 @@
 package com.wristai.ui.settings
 
+import kotlinx.coroutines.flow.catch
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -36,7 +37,7 @@ fun SettingsScreen(active: Boolean) {
     val app = WristApp.instance
     val s = LocalSettings.current
     val overlays = LocalOverlays.current
-    val memCount by remember { app.db.memories().observeAll() }.collectAsState(emptyList())
+    val memCount by remember { app.db.memories().observeAll().catch { notify("读取记忆失败") } }.collectAsState(emptyList())
     val state = rememberScalingLazyListState(initialCenterItemIndex = 0)
     // 从系统的安装、卸载页面回来时更新
     var engineReady by remember { mutableStateOf(WebEngine.isReady()) }

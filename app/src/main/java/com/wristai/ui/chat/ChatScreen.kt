@@ -72,6 +72,7 @@ import com.wristai.ui.theme.LocalAccentBrush
 import com.wristai.ui.theme.LocalPalette
 import com.wristai.ui.theme.WColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.flowOf
@@ -99,10 +100,10 @@ fun ChatScreen(active: Boolean) {
 
     val sid by engine.sessionId.collectAsState()
     val messages by remember(sid) {
-        if (sid == 0L) flowOf(emptyList()) else app.db.messages().observe(sid).distinctUntilChanged()
+        if (sid == 0L) flowOf(emptyList()) else app.db.messages().observe(sid).distinctUntilChanged().catch { engine.notify("读取会话失败") }
     }.collectAsState(emptyList())
     val session by remember(sid) {
-        if (sid == 0L) flowOf(null) else app.db.sessions().observe(sid).distinctUntilChanged()
+        if (sid == 0L) flowOf(null) else app.db.sessions().observe(sid).distinctUntilChanged().catch { engine.notify("读取会话失败") }
     }.collectAsState(null)
     // 流式内容每 0.1 秒变一次：整页只关心「哪条在生成」，具体内容只在那一条里读取，其余消息不跟着重组
     val liveState = engine.live.collectAsState()

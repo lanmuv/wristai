@@ -28,6 +28,8 @@ import com.wristai.ui.common.menu
 import com.wristai.ui.common.pick
 import com.wristai.ui.input.TextRequest
 import com.wristai.ui.input.input
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -220,8 +222,19 @@ fun AgentPage(overlays: Overlays) {
 
 @Composable
 fun MemoryPage(overlays: Overlays) {
-    val memories by remember { app.db.memories().observeAll() }.collectAsState(emptyList())
+    val memories by remember { app.db.memories().observeAll().catch { notify("读取记忆失败") } }.collectAsState(emptyList())
     val scope = rememberCoroutineScope()
+    fun write(block: suspend () -> Unit) {
+        scope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                notify("记忆保存失败，请检查存储空间")
+            }
+        }
+    }
     Page("长期记忆") {
         if (memories.isEmpty()) item { Hint("还没有记忆。对 AI 说「记住我喜欢…」即可添加") }
         memories.forEach { m ->
@@ -230,10 +243,10 @@ fun MemoryPage(overlays: Overlays) {
                     overlays.menu(null, listOf(
                         MenuItem("编辑") {
                             overlays.input(TextRequest("编辑记忆", initial = m.text) { t ->
-                                scope.launch { app.db.memories().update(m.copy(text = t.trim())) }
+                                write { app.db.memories().update(m.copy(text = t.trim())) }
                             })
                         },
-                        MenuItem("删除", danger = true) { scope.launch { app.db.memories().delete(m.id) } },
+                        MenuItem("删除", danger = true) { write { app.db.memories().delete(m.id) } },
                     ))
                 }
             }
@@ -241,7 +254,7 @@ fun MemoryPage(overlays: Overlays) {
         item {
             ItemCard("添加记忆", icon = WIcons.Plus) {
                 overlays.input(TextRequest("关于你的一条信息", hint = "例如：我住在杭州") { t ->
-                    if (t.isNotBlank()) scope.launch { app.db.memories().add(MemoryEntity(text = t.trim())) }
+                    if (t.isNotBlank()) write { app.db.memories().add(MemoryEntity(text = t.trim())) }
                 })
             }
         }
@@ -249,7 +262,7 @@ fun MemoryPage(overlays: Overlays) {
             item {
                 ActionButton("清空全部记忆", danger = true) {
                     overlays.confirm("清空全部 ${memories.size} 条记忆？", yes = "清空", danger = true) {
-                        scope.launch { app.db.memories().clear() }
+                        write { app.db.memories().clear() }
                     }
                 }
             }
