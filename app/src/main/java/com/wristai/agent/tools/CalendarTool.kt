@@ -66,19 +66,24 @@ object CalendarTool : AgentTool {
             },
         ) ?: return@withContext ToolOutput("写入日历失败", isError = true)
         val eventId = eventUri.lastPathSegment?.toLongOrNull()
-            ?: return@withContext ToolOutput("写入日历失败（没有拿到日程 id）", isError = true)
-        val reminder = app.contentResolver.insert(
-            CalendarContract.Reminders.CONTENT_URI,
-            ContentValues().apply {
-                put(CalendarContract.Reminders.EVENT_ID, eventId)
-                put(CalendarContract.Reminders.MINUTES, before)
-                put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT)
-            },
-        )
+        val reminder = try {
+            if (eventId == null) null else app.contentResolver.insert(
+                CalendarContract.Reminders.CONTENT_URI,
+                ContentValues().apply {
+                    put(CalendarContract.Reminders.EVENT_ID, eventId)
+                    put(CalendarContract.Reminders.MINUTES, before)
+                    put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT)
+                },
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
         if (reminder == null) {
             return@withContext ToolOutput(
-                "已添加日程「${args.argStr("title")}」，${args.argStr("start")}，但提醒没有设置成功，请让用户在日历里手动加提醒",
-                summary = "无提醒",
+                "日程已建好，提醒没加上。不要重复创建，请让用户在日历里手动加提醒。",
+                summary = "日程已建好，提醒没加上",
             )
         }
         ToolOutput("已添加日程「${args.argStr("title")}」，${args.argStr("start")}，提前 $before 分钟提醒", summary = args.argStr("start"))
