@@ -28,6 +28,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+/** 只在主线程使用。旧网页的关闭通知可能比下一次点击更晚到。 */
+internal class PageOpening {
+    private var current: Any? = null
+
+    fun begin(): Any? = if (current == null) Any().also { current = it } else null
+
+    fun release(token: Any) {
+        if (current === token) current = null
+    }
+}
+
 /**
  * 另外安装的网页内核「腕上浏览器」（watch-web 工程，手表系统没有 WebView）。
  * 内核在自己的进程里运行，这里绑定它的服务、提交网址、等结果。没装时 [isReady] 为 false，各处照旧。
@@ -71,18 +82,18 @@ object WebEngine {
         return withContext(Dispatchers.IO) { Rendered(answer.getString(URL).orEmpty(), answer.takeText(BODY)) }
     }
 
-    private var opening = false
+    private val opening = PageOpening()
 
     /** 在手表上显示网页，用户关掉后返回。上一个还没显示出来时再点不算 */
-    suspend fun browse(activity: ComponentActivity, url: String): Unit = withContext(Dispatchers.Main) {
-        if (opening) return@withContext
-        opening = true
+    suspend fun browse(activity: ComponentActivity, url: String, onOpening: () -> Unit): Unit = withContext(Dispatchers.Main.immediate) {
+        val token = opening.begin() ?: return@withContext
         try {
+            onOpening()
             submit(OPEN, onReady = { page ->
-                opening = false
                 // 等内核启动时用户已经离开，就不要再弹出来
                 if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) throw LlmException(CANCELLED)
                 open(activity, page)
+                opening.release(token)
             }) {
                 putString(URL, url)
                 putString(TITLE, url.toHttpUrlOrNull()?.host.orEmpty())
@@ -92,7 +103,7 @@ object WebEngine {
         } catch (e: LlmException) {
             if (e.message != CANCELLED) throw e
         } finally {
-            opening = false
+            opening.release(token)
         }
     }
 
@@ -110,12 +121,14 @@ object WebEngine {
 
     // ---- 以下都在主线程 ----
 
-    private class Waiting(val answer: CompletableDeferred<Bundle>, var onReady: ((PendingIntent) -> Unit)?)
-
-    /** 内核不认识调用方时不会答复，所以不能一直等 */
-    private fun expectReady(request: Waiting) = main.postDelayed({
-        if (request.onReady != null) request.answer.completeExceptionally(LlmException("网页内核没有响应，请更新或重装腕上浏览器"))
-    }, START_TIMEOUT)
+    private class Waiting(val answer: CompletableDeferred<Bundle>, var onReady: ((PendingIntent) -> Unit)?) {
+        val timeout = Runnable {
+            if (onReady != null) {
+                onReady = null
+                answer.completeExceptionally(LlmException("网页内核没有响应，请更新或重装腕上浏览器"))
+            }
+        }
+    }
 
     private val main = Handler(Looper.getMainLooper())
     private val waiting = HashMap<Int, Waiting>()
@@ -130,9 +143,10 @@ object WebEngine {
                 READY -> waiting[id]?.run {
                     @Suppress("DEPRECATION")
                     val page = data.getParcelable<PendingIntent>(PAGE)
-                    val open = onReady
+                    val open = onReady ?: return@run
                     onReady = null
-                    runCatching { open!!(page!!) }.onFailure {
+                    main.removeCallbacks(timeout)
+                    runCatching { open(page!!) }.onFailure {
                         answer.completeExceptionally(it as? LlmException ?: LlmException("网页内核打不开网页"))
                     }
                 }
@@ -211,9 +225,11 @@ object WebEngine {
                 } finally {
                     content.closeTexts()
                 }
-                if (onReady != null) expectReady(request)
+                if (onReady != null) main.postDelayed(request.timeout, START_TIMEOUT)
                 answer.await()
             } finally {
+                main.removeCallbacks(request.timeout)
+                request.onReady = null
                 // 还没等到答复就离开了（停止、超时）
                 if (waiting.remove(id) != null) {
                     val cancel = Message.obtain(null, CANCEL).apply { data = Bundle().apply { putInt(ID, id) } }
