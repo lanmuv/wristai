@@ -20,10 +20,13 @@ import android.os.SharedMemory
 import android.system.OsConstants
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.wristai.WristApp
 import com.wristai.llm.LlmException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -110,12 +113,17 @@ object WebEngine {
     /** 在手表上显示网页，用户关掉后返回。上一个还没显示出来时再点不算 */
     suspend fun browse(activity: ComponentActivity, url: String, onOpening: () -> Unit): Unit = withContext(Dispatchers.Main.immediate) {
         val token = opening.begin() ?: return@withContext
+        // 网页还没显示出来时，点链接的界面没了就不用再等；显示出来以后，底下的界面被系统回收或重建不能把网页带走
+        val job = currentCoroutineContext()[Job]
+        val gone = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_DESTROY) job?.cancel() }
+        activity.lifecycle.addObserver(gone)
         try {
             onOpening()
             submit(OPEN, read = {}, onReady = { page ->
                 // 等内核启动时用户已经离开，就不要再弹出来
                 if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) throw LlmException(CANCELLED)
                 open(activity, page)
+                activity.lifecycle.removeObserver(gone)
                 opening.release(token)
             }) {
                 putString(URL, url)
@@ -126,6 +134,7 @@ object WebEngine {
         } catch (e: LlmException) {
             if (e.message != CANCELLED) throw e
         } finally {
+            activity.lifecycle.removeObserver(gone)
             opening.release(token)
         }
     }
