@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.drawable.GradientDrawable
+import android.icu.text.BreakIterator
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -50,7 +51,9 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
@@ -114,7 +117,12 @@ fun TextInputScreen(req: TextRequest, close: () -> Unit) {
         val end = value.selection.max.coerceIn(0, t.length)
         value = when {
             start != end -> TextFieldValue(t.substring(0, start) + t.substring(end), TextRange(start))
-            start > 0 -> TextFieldValue(t.substring(0, start - 1) + t.substring(start), TextRange(start - 1))
+            start > 0 -> {
+                val chars = BreakIterator.getCharacterInstance().apply { setText(t) }
+                val from = chars.preceding(start)
+                val to = chars.following(from)
+                TextFieldValue(t.removeRange(from, to), TextRange(from))
+            }
             else -> value
         }
     }
@@ -136,7 +144,7 @@ fun TextInputScreen(req: TextRequest, close: () -> Unit) {
     if (ascii) {
         AsciiLayout(
             req = req,
-            text = value.text,
+            value = value,
             reveal = reveal,
             onToggleReveal = { reveal = !reveal },
             onKey = ::insert,
@@ -340,7 +348,7 @@ private class K(val label: String, val weight: Float = 1f, val icon: ImageVector
 @Composable
 private fun AsciiLayout(
     req: TextRequest,
-    text: String,
+    value: TextFieldValue,
     reveal: Boolean,
     onToggleReveal: () -> Unit,
     onKey: (String) -> Unit,
@@ -394,6 +402,9 @@ private fun AsciiLayout(
 
         // 输入框
         val fieldW = chordAt(fieldTop)
+        val scroll = rememberScrollState()
+        var cursorTop by remember { mutableStateOf(0) }
+        LaunchedEffect(cursorTop) { scroll.scrollTo(cursorTop) }
         Column(
             Modifier
                 .fillMaxWidth()
@@ -408,15 +419,26 @@ private fun AsciiLayout(
                     .background(Color(0xFF1F2328))
                     .clickable(enabled = req.secret, onClick = onToggleReveal)
                     .padding(horizontal = 8.dp, vertical = 4.dp)
-                    .verticalScroll(rememberScrollState(Int.MAX_VALUE)),
+                    .verticalScroll(scroll),
             ) {
-                val shown = if (reveal) text else "•".repeat(text.length)
+                val shown = if (reveal) value.text else "•".repeat(value.text.length)
+                val selection = value.selection
                 Text(
-                    when {
-                        shown.isNotEmpty() -> "$shown▏"
-                        req.hint.isNotEmpty() -> req.hint
-                        else -> req.title
+                    buildAnnotatedString {
+                        when {
+                            shown.isEmpty() -> append(req.hint.ifEmpty { req.title })
+                            selection.collapsed -> {
+                                append(shown.substring(0, selection.start))
+                                append("▏")
+                                append(shown.substring(selection.start))
+                            }
+                            else -> {
+                                append(shown)
+                                addStyle(SpanStyle(background = p.accent.copy(alpha = 0.5f)), selection.min, selection.max)
+                            }
+                        }
                     },
+                    onTextLayout = { cursorTop = it.getCursorRect(selection.min).top.toInt() },
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     color = if (shown.isEmpty()) WColors.textFaint else Color.White,
