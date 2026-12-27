@@ -132,10 +132,7 @@ private fun VoicePlatformPage(overlays: Overlays, id: String) {
             }
         }
         if (p.tts) item { ActionButton("用此平台试听") {
-            val prev = app.settings.current.voice.tts
-            upd { it.copy(voice = it.voice.copy(tts = id)) }
-            app.voice.speak(-1, "你好，这是${p.name}的声音。")
-            if (prev != id) notify("已把朗读引擎切换为 ${p.name}")
+            app.voice.speak(-1, "你好，这是${p.name}的声音。", platform = id)
         } }
     }
 }

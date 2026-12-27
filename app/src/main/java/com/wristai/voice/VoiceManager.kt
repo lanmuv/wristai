@@ -13,6 +13,7 @@ import com.wristai.WristApp
 import com.wristai.service.WorkService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -203,19 +204,19 @@ class VoiceManager(private val app: WristApp) {
         if (_speaking.value == id) stopSpeaking() else speak(id, text)
     }
 
-    fun speak(id: Long, text: String) {
+    fun speak(id: Long, text: String, platform: String = settings.tts) {
         stopSpeaking()
         val sentences = SpeechText.sentences(SpeechText.plain(text))
         if (sentences.isEmpty()) return
         _speaking.value = id
         val s = settings
-        speakJob = scope.launch {
+        speakJob = scope.launch(start = CoroutineStart.LAZY) {
             val held = app.settings.current.ui.backgroundWork && WorkService.start(app, "正在朗读…")
             try {
-                if (s.tts == "system") {
+                if (platform == "system") {
                     speakSystem(sentences, s.speed)
                 } else {
-                    val engine = TtsEngines.create(s.tts, s.creds, s.speed)
+                    val engine = TtsEngines.create(platform, s.creds, s.speed)
                         ?: throw IllegalStateException("请先在 设置 → 语音 里选择朗读引擎")
                     // 播放当前句的同时合成下一句，句间几乎无停顿。
                     // 预合成放在 supervisorScope 里：合成失败只在 await() 处抛出由下面的 catch 处理，
@@ -239,10 +240,14 @@ class VoiceManager(private val app: WristApp) {
                 Log.e("WristAI", "朗读失败", e)
                 notice("朗读失败：${e.message}")
             } finally {
-                if (_speaking.value == id) _speaking.value = null
+                if (speakJob === coroutineContext[Job]) {
+                    speakJob = null
+                    _speaking.value = null
+                }
                 if (held) WorkService.stop(app)
             }
         }
+        speakJob?.start()
     }
 
     fun stopSpeaking() {
