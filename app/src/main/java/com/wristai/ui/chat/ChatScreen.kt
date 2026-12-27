@@ -150,9 +150,9 @@ fun ChatScreen(active: Boolean) {
         onDispose { lifecycle.removeObserver(observer) }
     }
 
-    // 新消息出现时，如果本来就在底部附近，跟随到底部
+    // 发送或追问时，即使刚往上翻过也跟随新消息。
     LaunchedEffect(messages.size, sid) {
-        if (atBottom) listState.animateScrollToItem(0)
+        if (atBottom || busy) listState.animateScrollToItem(0)
     }
 
     fun copy(text: String) {
