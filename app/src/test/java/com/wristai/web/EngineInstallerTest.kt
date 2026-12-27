@@ -29,8 +29,8 @@ class EngineInstallerTest {
         part.delete()
     }
 
-    private fun fetch() = runBlocking {
-        EngineInstaller.fetchAll(server.url("/a.apk").toString(), part, data.size.toLong(), {}, retryDelay = 1, client = client)
+    private fun fetch(vararg paths: String = arrayOf("/a.apk")) = runBlocking {
+        EngineInstaller.fetchAll(paths.map { server.url(it).toString() }, part, data.size.toLong(), {}, retryDelay = 1, client = client)
     }
 
     private fun body(from: Int = 0) = Buffer().write(data, from, data.size - from)
@@ -52,6 +52,34 @@ class EngineInstallerTest {
         fetch()
         assertArrayEquals(data, part.readBytes())
         assertEquals(3, server.requestCount)
+    }
+
+    /** GitHub 下到一半连不上了：换备用地址，从断开的地方接着下 */
+    @Test fun continuesFromBackup() {
+        val ranges = mutableListOf<String?>()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            var n = 0
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                if (request.path == "/backup.apk") {
+                    val range = request.getHeader("Range").also(ranges::add)
+                    val from = range!!.removePrefix("bytes=").removeSuffix("-").toInt()
+                    return MockResponse().setResponseCode(206).setBody(body(from))
+                }
+                return if (n++ == 0) MockResponse().setBody(body()).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                else MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            }
+        }
+        fetch("/github.apk", "/backup.apk")
+        assertArrayEquals(data, part.readBytes())
+        assertEquals(1, ranges.size)
+    }
+
+    /** GitHub 正常时不能去碰备用地址 */
+    @Test fun leavesBackupAloneWhenFirstWorks() {
+        server.enqueue(MockResponse().setBody(body()))
+        fetch("/github.apk", "/backup.apk")
+        assertEquals(1, server.requestCount)
+        assertEquals("/github.apk", server.takeRequest().path)
     }
 
     /** 服务器不支持续传、从头给时不能接在后面 */

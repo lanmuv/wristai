@@ -27,17 +27,11 @@ data class LatestInfo(
     val notes: String = "",
 )
 
-/** App 内更新：读取对象存储上公开的 latest.json，下载 APK 后调起系统安装 */
+/** App 内更新：读取公开的 latest.json，下载 APK 后调起系统安装。来源见 [UpdateSource] */
 object Updater {
-    val latestApkUrl get() = BuildConfig.UPDATE_BASE + "latest.apk"
+    val downloadPage get() = UpdateSource.APP.page
 
-    suspend fun check(): LatestInfo = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(BuildConfig.UPDATE_BASE + "latest.json?t=${System.currentTimeMillis()}").build()
-        Http.client.newCall(req).execute().use { r ->
-            if (!r.isSuccessful) throw LlmException("检查更新失败 HTTP ${r.code}")
-            Http.json.decodeFromString(LatestInfo.serializer(), r.body?.string().orEmpty())
-        }
-    }
+    suspend fun check(): LatestInfo = UpdateSource.APP.manifest { Http.json.decodeFromString(LatestInfo.serializer(), it) }
 
     fun hasUpdate(info: LatestInfo) = info.versionCode > BuildConfig.VERSION_CODE
 
@@ -54,8 +48,20 @@ object Updater {
         val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
         val file = File(dir, info.apk)
-        val req = Request.Builder().url(BuildConfig.UPDATE_BASE + info.apk).build()
-        Http.client.newCall(req).awaitUse { r ->
+        firstWorking(UpdateSource.APP.apkUrls(info.versionName, info.apk)) { fetch(it, file, info, onProgress) }
+        // 再确认是本应用、且确实是更新的版本（防止清单和安装包不一致，装了又提示更新的循环）
+        val pkg = ctx.packageManager.getPackageArchiveInfo(file.path, 0)
+        if (pkg == null || pkg.packageName != ctx.packageName || pkg.longVersionCode <= BuildConfig.VERSION_CODE ||
+            pkg.longVersionCode != info.versionCode.toLong()) {
+            file.delete()
+            throw LlmException("安装包与本应用不匹配")
+        }
+        file
+    }
+
+    /** 下载到 [file] 并核对校验值 */
+    private suspend fun fetch(url: String, file: File, info: LatestInfo, onProgress: (Int) -> Unit) {
+        UpdateSource.client.newCall(Request.Builder().url(url).build()).awaitUse { r ->
             if (!r.isSuccessful) throw LlmException("下载失败 HTTP ${r.code}")
             val body = r.body ?: throw LlmException("下载失败")
             val total = body.contentLength().takeIf { it > 0 } ?: info.size
@@ -88,14 +94,6 @@ object Updater {
                 throw LlmException("安装包校验失败，请重试")
             }
         }
-        // 再确认是本应用、且确实是更新的版本（防止清单和安装包不一致，装了又提示更新的循环）
-        val pkg = ctx.packageManager.getPackageArchiveInfo(file.path, 0)
-        if (pkg == null || pkg.packageName != ctx.packageName || pkg.longVersionCode <= BuildConfig.VERSION_CODE ||
-            pkg.longVersionCode != info.versionCode.toLong()) {
-            file.delete()
-            throw LlmException("安装包与本应用不匹配")
-        }
-        file
     }
 
     /**

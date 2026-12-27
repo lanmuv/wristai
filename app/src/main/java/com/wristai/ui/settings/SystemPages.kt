@@ -360,7 +360,7 @@ fun AboutPage(overlays: Overlays) {
                 }
             }
         }
-        item { Hint("也可在手表浏览器打开：\n${Updater.latestApkUrl}") }
+        item { Hint("也可在浏览器里下载：\n${Updater.downloadPage}") }
         item { SectionTitle("设备诊断") }
         item { Hint("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}\nABI：${Build.SUPPORTED_ABIS.joinToString()}") }
         item {

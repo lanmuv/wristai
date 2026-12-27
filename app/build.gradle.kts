@@ -29,9 +29,6 @@ android {
         targetSdk = 30
         versionCode = versionProps.getProperty("versionCode").toInt()
         versionName = versionProps.getProperty("versionName")
-        buildConfigField("String", "UPDATE_BASE", "\"https://mumu.cn-nb2.rains3.com/wristai/\"")
-        // 网页内核「腕上浏览器」的下载目录
-        buildConfigField("String", "ENGINE_BASE", "\"https://mumu.cn-nb2.rains3.com/wristweb/\"")
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=none") }

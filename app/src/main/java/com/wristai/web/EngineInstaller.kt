@@ -3,10 +3,11 @@ package com.wristai.web
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
-import com.wristai.BuildConfig
 import com.wristai.llm.Http
 import com.wristai.llm.LlmException
 import com.wristai.llm.awaitUse
+import com.wristai.update.UpdateSource
+import com.wristai.update.firstWorking
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -18,7 +19,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 
 /** 查找、下载网页内核。安装包近百兆，所以支持断点续传 */
 object EngineInstaller {
@@ -36,7 +36,7 @@ object EngineInstaller {
 
     class Release internal constructor(val versionCode: Long, val versionName: String, val notes: String, internal val file: ApkFile) {
         val size get() = file.size
-        val url get() = BuildConfig.ENGINE_BASE + file.apk
+        internal val urls get() = UpdateSource.ENGINE.apkUrls(versionName, file.apk)
     }
 
     private const val DIR = "engine"
@@ -45,16 +45,8 @@ object EngineInstaller {
     private val SHA256_HEX = Regex("^[0-9a-fA-F]{64}$")
     private val APK_NAME = Regex("^[A-Za-z0-9._-]+\\.apk$")
 
-    /** 断网时连接不会报错，15 秒没有数据就重连 */
-    private val client by lazy { Http.client.newBuilder().readTimeout(15, TimeUnit.SECONDS).build() }
-
-    suspend fun check(): Release {
-        val req = Request.Builder().url(BuildConfig.ENGINE_BASE + "web.json?t=${System.currentTimeMillis()}").build()
-        val text = client.newCall(req).awaitUse { r ->
-            if (!r.isSuccessful) throw LlmException("读取版本信息失败 HTTP ${r.code}")
-            r.body?.string().orEmpty()
-        }
-        return pick(Http.json.decodeFromString(Manifest.serializer(), text), Build.SUPPORTED_ABIS.toList())
+    suspend fun check(): Release = UpdateSource.ENGINE.manifest {
+        pick(Http.json.decodeFromString(Manifest.serializer(), it), Build.SUPPORTED_ABIS.toList())
     }
 
     /** 每种架构一个安装包，取手表优先支持的那个 */
@@ -92,7 +84,7 @@ object EngineInstaller {
         // 安装时系统还要复制一份并解开
         val need = r.size * 4 - part.length()
         if (dir.usableSpace < need) throw LlmException("手表空间不够，先腾出 ${need / 1024 / 1024} MB")
-        fetchAll(r.url, part, r.size, onProgress)
+        fetchAll(r.urls, part, r.size, onProgress)
         val problem = verify(ctx, part, r)
         if (problem != null) {
             part.delete()
@@ -115,14 +107,24 @@ object EngineInstaller {
         return if (certificate == WebEngine.CERTIFICATE) null else "安装包签名不对，已删除"
     }
 
-    /** 把 [url] 下载到 [part]，已有的部分不重复下。连续几次一点都没下到才算失败 */
+    /** 下载到 [part]，已有的部分不重复下。一个地址连续几次一点都没下到，就换 [urls] 里的下一个接着下；后面还有备用地址时早一点放弃 */
     internal suspend fun fetchAll(
-        url: String,
+        urls: List<String>,
         part: File,
         size: Long,
         onProgress: (Int) -> Unit,
         retryDelay: Long = 2_000,
-        client: OkHttpClient = this.client,
+        client: OkHttpClient = UpdateSource.client,
+    ) = firstWorking(urls) { url -> fetchFrom(url, part, size, onProgress, if (url == urls.last()) 3 else 2, retryDelay, client) }
+
+    private suspend fun fetchFrom(
+        url: String,
+        part: File,
+        size: Long,
+        onProgress: (Int) -> Unit,
+        retries: Int,
+        retryDelay: Long,
+        client: OkHttpClient,
     ) = withContext(Dispatchers.IO) {
         var failures = 0
         while (part.length() != size) {
@@ -134,7 +136,7 @@ object EngineInstaller {
             } catch (e: IOException) {
                 ensureActive()
                 failures = if (part.length() > before) 1 else failures + 1
-                if (failures > 3) throw LlmException("网络断开了，已下载的部分会保留，再点一次继续")
+                if (failures > retries) throw LlmException("网络断开了，已下载的部分会保留，再点一次继续")
                 delay(retryDelay * failures)
             }
         }

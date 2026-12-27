@@ -4,7 +4,7 @@
 
 ## 安装
 
-手表浏览器打开 <https://mumu.cn-nb2.rains3.com/wristai/latest.apk> 下载安装；之后可在 设置 → 关于与更新 里一键更新。安装包也在 [Releases](https://github.com/lanmuv/wristai/releases)。
+在 [Releases](https://github.com/lanmuv/wristai/releases/latest) 下载安装；之后可在 设置 → 关于与更新 里一键更新。更新默认从 GitHub 下载，连不上时自动换备用地址。
 
 需要自备至少一家模型厂商的 API Key，在 设置 里填写；Key 只存在手表上，请求直接发给对应厂商。
 
@@ -54,7 +54,7 @@
 
 ```sh
 scripts/sign.sh                  # 把当前提交的包取到服务器；不是 main 的包在这里签名
-scripts/release.sh "更新说明"    # 核对后上传到对象存储，应用内更新从那里读取
+scripts/release.sh "更新说明"    # 核对后上传到对象存储（备用），再发到 GitHub Release（应用优先从这里更新）
 ```
 
 `remote.sh` 在服务器上直接编译，现在只在做带测试入口的包时用。版本号在 `version.properties`，存储凭据只在服务器上。

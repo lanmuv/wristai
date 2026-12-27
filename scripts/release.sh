@@ -1,6 +1,6 @@
 #!/bin/sh
-# 开发机上执行：把服务器上签好的安装包和 latest.json 发布到对象存储（rclone 凭据只在服务器上）。
-# 用法：scripts/release.sh "更新说明"    先用 scripts/sign.sh 取包
+# 开发机上执行：把服务器上签好的安装包和 latest.json 发布到对象存储（rclone 凭据只在服务器上），再发到 GitHub Release。
+# 用法：scripts/release.sh "更新说明" [GitHub 上的说明.md]    先用 scripts/sign.sh 取包
 set -e
 cd "$(dirname "$0")/.."
 VC=$(grep '^versionCode=' version.properties | cut -d= -f2)
@@ -35,4 +35,4 @@ rclone copyto /tmp/wristai-latest.json "$DEST/latest.json"
 echo "已发布 $VN ($VC)"
 X
 )'"
-echo "https://mumu.cn-nb2.rains3.com/wristai/latest.apk"
+scripts/github-release.sh "${2:-}"
