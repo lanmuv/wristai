@@ -5,7 +5,7 @@
 # 签好的放在服务器 /root/wristai-out/wristai-<版本号>.apk。
 set -e
 cd "$(dirname "$0")/.."
-[ -n "$1" ] || [ -z "$(git status --porcelain)" ] || { echo "有没提交的改动，GitHub 上的包里没有它们"; exit 1; }
+[ -n "$1" ] || [ -z "$(git status --porcelain -- app '*.kts' '*.properties')" ] || { echo "有没提交的改动，GitHub 上的包里没有它们"; exit 1; }
 SHA=$(git rev-parse "${1:-HEAD}")
 VN=$(git show "$SHA:version.properties" | grep '^versionName=' | cut -d= -f2)
 REPO=lanmuv/wristai
