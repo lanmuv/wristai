@@ -5,6 +5,7 @@ import com.wristai.data.settings.Presets
 import com.wristai.agent.Prompts
 import com.wristai.agent.SearchSession
 import com.wristai.agent.ToolRegistry
+import com.wristai.agent.noteFinalRound
 import com.wristai.data.db.MemoryEntity
 import com.wristai.data.settings.AppSettings
 import kotlinx.coroutines.flow.toList
@@ -185,6 +186,32 @@ class LiveDeepSeekTest {
         val u = ev.filterIsInstance<LlmEvent.Usage>().last()
         println("follow-up $u " + text(ev).take(150))
         assertTrue("追问只命中了 ${u.cached}/${u.input}", u.cached >= u.input * 8 / 10)
+    }
+
+    /** 工具轮数用完的那次请求：工具定义还在、只附一句提示，缓存要保住，模型也要直接作答 */
+    @Test
+    fun finalRoundKeepsCacheAndAnswers() {
+        assumeTrue(key.isNotBlank())
+        val p = Presets.providerTemplates().first { it.id == "deepseek" }.copy(apiKey = key)
+        val s = AppSettings(providers = listOf(p), providerId = p.id, model = "deepseek-flash", effort = Effort.HIGH)
+        val tools = ToolRegistry.enabled(s, false)
+        val long = (1..400).joinToString("；") { "第${it}条背景资料，内容编号$it" }
+        val q = HistMsg("user", "$long\n先看时间，再看天气（北京），再看电量，一个一个来" + Prompts.sentAt(System.currentTimeMillis()))
+        val req = LlmRequest(p, s.model, Prompts.system(s, "", tools, "DeepSeek 联网搜索"), listOf(q), tools = tools.map { it.spec() }, effort = s.effort, nativeSearch = true)
+        val first = collect(req)
+        val calls = first.filterIsInstance<LlmEvent.ToolCall>()
+        assertTrue(calls.isNotEmpty())
+        val turn = mutableListOf<TurnItem>(
+            TurnItem.Assistant(first.filterIsInstance<LlmEvent.Completed>().single().raw),
+            TurnItem.ToolResults(calls.map { ToolResult(it.id, it.name, "2026年12月23日 星期三 16:53") }),
+        )
+        assertTrue(noteFinalRound(turn))
+        Thread.sleep(5000)
+        val last = collect(req.copy(turn = turn))
+        val u = last.filterIsInstance<LlmEvent.Usage>().last()
+        println("final $u " + text(last).take(100))
+        assertTrue("只命中了 ${u.cached}/${u.input}", u.cached >= u.input * 8 / 10)
+        assertTrue(last.none { it is LlmEvent.ToolCall } && text(last).isNotBlank())
     }
 
     /** 记忆和日期挪到用户消息里之后，模型照样要知道 */
