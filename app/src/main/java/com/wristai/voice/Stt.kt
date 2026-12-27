@@ -1,5 +1,6 @@
 package com.wristai.voice
 
+import com.wristai.llm.credentialHeader
 import android.util.Base64
 import com.wristai.llm.Http
 import com.wristai.llm.LlmException
@@ -94,7 +95,7 @@ object SttEngines {
             .build()
         val text = exec(
             Request.Builder().url(DeepSeekVoice.ASR_URL)
-                .header("Authorization", "Bearer $key").post(body).build(),
+                .credentialHeader("Authorization", "Bearer $key").post(body).build(),
         )
         return parseObj(text)?.str("text")?.trim().orEmpty()
     }
@@ -107,7 +108,7 @@ object SttEngines {
             .build()
         val text = exec(
             Request.Builder().url(Http.joinUrl(base, "audio/transcriptions"))
-                .header("Authorization", "Bearer $key").post(body).build(),
+                .credentialHeader("Authorization", "Bearer $key").post(body).build(),
         )
         return parseObj(text)?.str("text") ?: text.trim()
     }
@@ -133,7 +134,7 @@ object SttEngines {
         }
         val text = exec(
             Request.Builder().url("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
-                .header("Authorization", "Bearer $key")
+                .credentialHeader("Authorization", "Bearer $key")
                 .post(body.toString().toRequestBody(Http.JSON_MEDIA)).build(),
         )
         return parseObj(text)?.arr("choices")?.objects()?.firstOrNull()?.obj("message")?.str("content").orEmpty()
@@ -152,8 +153,8 @@ object SttEngines {
             .header("X-Api-Request-Id", UUID.randomUUID().toString())
             .header("X-Api-Sequence", "-1")
             .apply {
-                if (apiKey.isNotBlank()) header("X-Api-Key", apiKey)
-                else header("X-Api-App-Key", appId).header("X-Api-Access-Key", token)
+                if (apiKey.isNotBlank()) credentialHeader("X-Api-Key", apiKey)
+                else credentialHeader("X-Api-App-Key", appId).credentialHeader("X-Api-Access-Key", token)
             }
             .post(body.toString().toRequestBody(Http.JSON_MEDIA))
             .build()
@@ -199,7 +200,7 @@ object SttEngines {
             if (sk.isNotBlank()) put("token", withContext(Dispatchers.IO) { BaiduToken.get(ak, sk) })
         }
         val req = Request.Builder().url("https://vop.baidu.com/server_api")
-            .apply { if (sk.isBlank()) header("Authorization", "Bearer $ak") }
+            .apply { if (sk.isBlank()) credentialHeader("Authorization", "Bearer $ak") }
             .post(body.toString().toRequestBody(Http.JSON_MEDIA)).build()
         val o = parseObj(exec(req)) ?: throw LlmException("百度返回异常")
         val err = o.int("err_no") ?: 0

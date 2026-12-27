@@ -1,5 +1,6 @@
 package com.wristai.voice
 
+import com.wristai.llm.credentialHeader
 import android.util.Base64
 import com.wristai.llm.Http
 import com.wristai.llm.LlmException
@@ -46,7 +47,7 @@ object Tc3 {
         val auth = authorization(service, host, ct, payload, secretId, secretKey, timestamp)
         return Request.Builder()
             .url("https://$host/")
-            .header("Authorization", auth)
+            .credentialHeader("Authorization", auth)
             .header("X-TC-Action", action)
             .header("X-TC-Version", version)
             .header("X-TC-Timestamp", timestamp.toString())

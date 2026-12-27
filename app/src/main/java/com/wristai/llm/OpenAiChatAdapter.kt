@@ -94,7 +94,7 @@ object OpenAiChatAdapter : ProtocolAdapter {
         }
         return Request.Builder()
             .url(Http.joinUrl(p.baseUrl, "chat/completions"))
-            .header("Authorization", "Bearer ${p.apiKey}")
+            .credentialHeader("Authorization", "Bearer ${p.apiKey}")
             .header("Accept", "text/event-stream")
             .post(body.toString().toRequestBody(Http.JSON_MEDIA))
             .build()
@@ -237,7 +237,7 @@ object OpenAiChatAdapter : ProtocolAdapter {
 
     override fun modelsRequest(p: ProviderConfig): Request = Request.Builder()
         .url(Http.joinUrl(p.baseUrl, "models"))
-        .header("Authorization", "Bearer ${p.apiKey}")
+        .credentialHeader("Authorization", "Bearer ${p.apiKey}")
         .get()
         .build()
 

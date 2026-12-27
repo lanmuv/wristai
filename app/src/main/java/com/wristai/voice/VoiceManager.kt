@@ -74,7 +74,12 @@ class VoiceManager(private val app: WristApp) {
             listenSystem(onText)
             return
         }
-        val streaming = SttEngines.streaming(s.stt, s.creds)
+        val streaming = try {
+            SttEngines.streaming(s.stt, s.creds)
+        } catch (e: Exception) {
+            notice(if (e is com.wristai.llm.LlmException) e.message.orEmpty() else "识别引擎启动失败，请检查语音设置")
+            return
+        }
         val batch = if (streaming == null) SttEngines.batch(s.stt, s.creds) else null
         if (streaming == null && batch == null) {
             notice("请先在 设置 → 语音 里选择识别引擎")

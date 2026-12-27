@@ -1,5 +1,6 @@
 package com.wristai.voice
 
+import com.wristai.llm.credentialHeader
 import android.util.Base64
 import com.wristai.llm.Http
 import com.wristai.llm.awaitUse
@@ -77,7 +78,7 @@ object TtsEngines {
         }
         return call(
             Request.Builder().url(DeepSeekVoice.TTS_URL)
-                .header("Authorization", "Bearer $key")
+                .credentialHeader("Authorization", "Bearer $key")
                 .post(body.toString().toRequestBody(Http.JSON_MEDIA)).build(),
         ) { r ->
             if (!r.isSuccessful) throw Http.errorOf(r)
@@ -99,7 +100,7 @@ object TtsEngines {
         }
         return call(
             Request.Builder().url(Http.joinUrl(base, "audio/speech"))
-                .header("Authorization", "Bearer $key")
+                .credentialHeader("Authorization", "Bearer $key")
                 .post(body.toString().toRequestBody(Http.JSON_MEDIA)).build(),
         ) { r ->
             if (!r.isSuccessful) throw Http.errorOf(r)
@@ -118,7 +119,7 @@ object TtsEngines {
         }
         return call(
             Request.Builder().url("https://open.bigmodel.cn/api/paas/v4/audio/speech")
-                .header("Authorization", "Bearer $key")
+                .credentialHeader("Authorization", "Bearer $key")
                 .post(body.toString().toRequestBody(Http.JSON_MEDIA)).build(),
         ) { r ->
             if (!r.isSuccessful) throw Http.errorOf(r)
@@ -138,7 +139,7 @@ object TtsEngines {
         }
         val url = call(
             Request.Builder().url("https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation")
-                .header("Authorization", "Bearer $key")
+                .credentialHeader("Authorization", "Bearer $key")
                 .post(body.toString().toRequestBody(Http.JSON_MEDIA)).build(),
         ) { r ->
             if (!r.isSuccessful) throw Http.errorOf(r)
@@ -175,7 +176,7 @@ object TtsEngines {
         }
         return call(
             Request.Builder().url("https://openspeech.bytedance.com/api/v1/tts")
-                .header("Authorization", "Bearer;$token")
+                .credentialHeader("Authorization", "Bearer;$token")
                 .post(body.toString().toRequestBody(Http.JSON_MEDIA)).build(),
         ) { r ->
             val o = parseObj(r.body?.string().orEmpty()) ?: throw LlmException("豆包语音返回异常 HTTP ${r.code}")
@@ -203,7 +204,7 @@ object TtsEngines {
         }
         return call(
             Request.Builder().url("https://api.minimax.cn/v1/t2a_v2")
-                .header("Authorization", "Bearer $key")
+                .credentialHeader("Authorization", "Bearer $key")
                 .post(body.toString().toRequestBody(Http.JSON_MEDIA)).build(),
         ) { r ->
             if (!r.isSuccessful) throw Http.errorOf(r)
