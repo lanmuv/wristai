@@ -157,17 +157,18 @@ class ChatEngine(private val app: WristApp) {
         if (_live.value?.sessionId == id) stop()
         postJobs.remove(id)?.cancel()
         db.sessions().delete(id)
-        if (_sessionId.value == id) newSession()
+        if (_sessionId.value == id) openSession(0)
     }
 
     fun deleteUnstarred() = scope.launch {
-        val active = _live.value?.sessionId
-        if (active != null && db.sessions().get(active)?.starred == false && _live.value?.sessionId == active) stop()
         db.sessions().deleteUnstarred()
+        val active = _live.value?.sessionId
+        if (active != null && db.sessions().get(active) == null && _live.value?.sessionId == active) stop()
         for (sid in postJobs.keys.toList()) {
             if (db.sessions().get(sid) == null) postJobs.remove(sid)?.cancel()
         }
-        if (_sessionId.value != 0L && db.sessions().get(_sessionId.value) == null) newSession()
+        val current = _sessionId.value
+        if (current != 0L && db.sessions().get(current) == null && _sessionId.value == current) openSession(0)
     }
 
     // ---------------------------------------------------------------- 对话

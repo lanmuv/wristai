@@ -99,12 +99,16 @@ fun ChatScreen(active: Boolean) {
     val p = LocalPalette.current
 
     val sid by engine.sessionId.collectAsState()
-    val messages by remember(sid) {
-        if (sid == 0L) flowOf(emptyList()) else app.db.messages().observe(sid).distinctUntilChanged().catch { engine.notify("读取会话失败") }
-    }.collectAsState(emptyList())
-    val session by remember(sid) {
-        if (sid == 0L) flowOf(null) else app.db.sessions().observe(sid).distinctUntilChanged().catch { engine.notify("读取会话失败") }
-    }.collectAsState(null)
+    val messages by key(sid) {
+        remember(sid) {
+            if (sid == 0L) flowOf(emptyList()) else app.db.messages().observe(sid).distinctUntilChanged().catch { engine.notify("读取会话失败") }
+        }.collectAsState(emptyList())
+    }
+    val session by key(sid) {
+        remember(sid) {
+            if (sid == 0L) flowOf(null) else app.db.sessions().observe(sid).distinctUntilChanged().catch { engine.notify("读取会话失败") }
+        }.collectAsState(null)
+    }
     // 流式内容每 0.1 秒变一次：整页只关心「哪条在生成」，具体内容只在那一条里读取，其余消息不跟着重组
     val liveState = engine.live.collectAsState()
     val liveId by remember { derivedStateOf { liveState.value?.messageId } }
