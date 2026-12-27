@@ -395,8 +395,15 @@ class ChatEngine(private val app: WristApp) {
                 acc.phase = "思考中…"
                 acc.publish(force = true)
             }
+            // 回答已经拿到了，清理失败不能让它变成出错
             if (search.replayRejected) replayScope(provider, s.model)?.let { scope ->
-                db.replays().delete(db.replays().sizes(sid, scope).map { it.messageId })
+                try {
+                    db.replays().deleteScope(sid, scope)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "失效的原始消息没有删掉", e)
+                }
             }
             if (acc.content.isBlank()) throw LlmException("模型没有返回内容")
             finalMsg = acc.toEntity(MsgStatus.DONE)
@@ -453,6 +460,8 @@ class ChatEngine(private val app: WristApp) {
         val msgs = db.messages().recent(sid, session.summarizedUpTo, keep.coerceAtLeast(2), reasoning)
             .asReversed().filter { it.content.isNotBlank() }.dropWhile { it.role != "user" }
         val answers = msgs.filter { it.role == "assistant" }
+        // 滑出窗口的不会再发送，原始消息不用留着占空间
+        msgs.firstOrNull()?.let { db.replays().deleteUpTo(sid, it.id - 1) }
         val history = HashMap<Long, HistMsg>()
         // 当时的原始消息逐字回传，和服务端缓存的前缀完全一致；放不下的改用下面的明文记录
         replayScope(provider, s.model)?.let { scope ->
@@ -460,7 +469,7 @@ class ChatEngine(private val app: WristApp) {
             val saved = db.replays().sizes(sid, scope).filter { it.messageId in ids }
             val drop = replayDrop(saved.map { it.bytes }, replayBudget(s.agent.compressAt))
             // 真的删掉，下一轮才不会又放回来、让前缀来回变
-            if (drop > 0) db.replays().delete(saved.take(drop).map { it.messageId })
+            saved.take(drop).map { it.messageId }.chunked(500).forEach { db.replays().delete(it) }
             val text = answers.associateBy { it.id }
             for (r in saved.drop(drop)) {
                 val data = db.replays().data(r.messageId)?.let { runCatching { Http.json.parseToJsonElement(it) as JsonArray }.getOrNull() } ?: continue
@@ -551,7 +560,7 @@ class ChatEngine(private val app: WristApp) {
             }
         } catch (e: Exception) {
             // 截断、断开的请求一样计费
-            if (usageIn > 0) record()
+            if (usageIn > 0 || usageOut > 0) record()
             throw e
         }
         record()

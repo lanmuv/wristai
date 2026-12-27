@@ -197,6 +197,9 @@ interface ReplayDao {
     @Query("DELETE FROM replays WHERE messageId IN (:ids)")
     suspend fun delete(ids: List<Long>)
 
+    @Query("DELETE FROM replays WHERE scope = :scope AND messageId IN (SELECT id FROM messages WHERE sessionId = :sid)")
+    suspend fun deleteScope(sid: Long, scope: String)
+
     @Query("DELETE FROM replays WHERE messageId <= :upTo AND messageId IN (SELECT id FROM messages WHERE sessionId = :sid)")
     suspend fun deleteUpTo(sid: Long, upTo: Long)
 

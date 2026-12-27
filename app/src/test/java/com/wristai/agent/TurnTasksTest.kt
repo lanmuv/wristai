@@ -103,6 +103,9 @@ class TurnTasksTest {
         assertTrue(big.size - cut <= 3)
         // 至少留最近一问一答
         assertTrue(compressionEnd(big, 10, room = 1) { 10 } <= big.size - 2)
+        // 后面跟着没得到回答的提问时，最近一次完整的问答还是要留下
+        val unanswered = messages.take(4) + List(3) { MessageEntity(id = 20L + it, sessionId = 1, role = "user", content = "再问") }
+        assertEquals(2, compressionEnd(unanswered, 2, room = 1) { 10 })
         for (n in 1..14) {
             val cut = compressionEnd(messages.take(n), 4)
             assertEquals("user", messages[cut].role)
@@ -115,6 +118,10 @@ class TurnTasksTest {
         val turn = mutableListOf<TurnItem>(TurnItem.ToolResults(listOf(ToolResult("a", "t", "一"), ToolResult("b", "t", "二"))))
         assertTrue(noteFinalRound(turn))
         assertEquals(listOf("一", "二\n\n" + Prompts.FINAL_ROUND), (turn.single() as TurnItem.ToolResults).results.map { it.content })
+        // Kimi 内置搜索的参数要原样传回去
+        val kimi = mutableListOf<TurnItem>(TurnItem.ToolResults(listOf(ToolResult("a", "t", "一"), ToolResult("b", "\$web_search", "{}"))))
+        assertFalse(noteFinalRound(kimi))
+        assertEquals("{}", (kimi.single() as TurnItem.ToolResults).results.last().content)
         assertFalse(noteFinalRound(mutableListOf()))
         assertFalse(noteFinalRound(mutableListOf(TurnItem.Assistant(kotlinx.serialization.json.JsonArray(emptyList())))))
     }

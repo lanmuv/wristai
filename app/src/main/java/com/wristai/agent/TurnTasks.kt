@@ -75,11 +75,14 @@ internal class TurnTasks(
 internal fun compressionEnd(
     messages: List<MessageEntity>, keep: Int, room: Int = Int.MAX_VALUE, tokens: (MessageEntity) -> Int = { 0 },
 ): Int {
-    var end = (messages.size - keep.coerceAtLeast(2) downTo 1).firstOrNull { messages[it].role == "user" } ?: 0
-    // 留下的仍超过 [room] 个 token 就再少留几条，否则下一轮又要压缩，每轮都从头计费。至少留最近一问一答
+    // 最近一次完整的问答总要留下：后面可能还跟着几条没得到回答的提问，光数条数会把它压掉
+    val answer = messages.indexOfLast { it.role == "assistant" }
+    val newest = if (answer < 0) messages.size - 2 else (answer downTo 0).firstOrNull { messages[it].role == "user" } ?: 0
+    var end = (minOf(messages.size - keep.coerceAtLeast(2), newest) downTo 1).firstOrNull { messages[it].role == "user" } ?: 0
+    // 留下的仍超过 [room] 个 token 就再少留几条，否则下一轮又要压缩，每轮都从头计费
     var left = messages.drop(end).sumOf { tokens(it).toLong() }
     while (left > room) {
-        val next = (end + 1..messages.size - 2).firstOrNull { messages[it].role == "user" } ?: break
+        val next = (end + 1..newest).firstOrNull { messages[it].role == "user" } ?: break
         left -= messages.subList(end, next).sumOf { tokens(it).toLong() }
         end = next
     }
@@ -110,6 +113,8 @@ internal fun searchAccess(mode: SearchMode, nativeAvailable: Boolean, clientAvai
 internal fun noteFinalRound(turn: MutableList<TurnItem>): Boolean {
     val item = turn.lastOrNull() as? TurnItem.ToolResults ?: return false
     val r = item.results.lastOrNull() ?: return false
+    // Kimi 内置搜索的「结果」是要原样传回去的参数，不能改
+    if (r.name.startsWith("$")) return false
     turn[turn.lastIndex] = TurnItem.ToolResults(item.results.dropLast(1) + r.copy(content = r.content + "\n\n" + Prompts.FINAL_ROUND))
     return true
 }

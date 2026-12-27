@@ -54,6 +54,7 @@ internal class SearchSession(
         retry: (String) -> Unit,
         send: suspend (LlmRequest) -> LlmEvent.Completed,
     ): LlmEvent.Completed {
+        val rejectedBefore = replayRejected
         while (true) {
             currentCoroutineContext().ensureActive()
             val req = make().copy(history = history, legacyWeb = legacy)
@@ -88,8 +89,8 @@ internal class SearchSession(
             }
             access = SearchAccess(native = false, client = true)
             failedOver = true
-            // 去掉原始消息之后仍然失败，说明问题出在联网上，存着的原始消息没有坏
-            replayRejected = false
+            // 去掉原始消息之后仍然失败，说明问题出在联网上，存着的原始消息没有坏（之前的请求已经确认坏了的除外）
+            replayRejected = rejectedBefore
             history = history.map { it.copy(replay = null) }
             retry("DeepSeek 原生联网不可用，改用客户端搜索")
         }

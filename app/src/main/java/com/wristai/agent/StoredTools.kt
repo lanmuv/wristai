@@ -14,8 +14,8 @@ internal const val REPLAY_BYTES_PER_TOKEN = 5
 
 /**
  * 原样回传的总量上限（字节）。带搜索的回答一条就有约 100 KB，丢掉旧的会让后面整段缓存作废，
- * 所以比压缩的触发点稍高：正常情况总是先压缩，只有关掉压缩或压缩失败时才丢。
- * 手表每次请求都要把它们重新上传一遍，再大就太慢了。
+ * 所以比压缩的触发点稍高，先压缩、后丢弃。手表每次请求都要把它们重新上传一遍，总共不能超过 1 MiB（约 21 万 token）：
+ * 压缩阈值选到 256k 以上时是先丢，丢的几条改用明文记录，对话内容不受影响。
  */
 internal fun replayBudget(compressAt: Int): Int =
     (compressAt * 6L).coerceIn(96L * 1024, MAX_REPLAY_TOTAL.toLong()).toInt()

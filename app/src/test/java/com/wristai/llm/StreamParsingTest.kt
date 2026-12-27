@@ -48,6 +48,8 @@ class StreamParsingTest {
         server.enqueue(
             sse(
                 """data: {"type":"message_start","message":{"usage":{"input_tokens":151,"cache_read_input_tokens":19840}}}""",
+                """data: {"type":"content_block_start","index":5,"content_block":{"type":"server_tool_use","id":"s5","name":"web_search","input":{"query":"q"}}}""",
+                """data: {"type":"content_block_stop","index":5}""",
                 """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"好"}}""",
                 """data: {"type":"content_block_stop","index":0}""",
                 """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":7863,"cache_read_input_tokens":40064,"output_tokens":659}}""",
@@ -55,8 +57,45 @@ class StreamParsingTest {
             ),
         )
         val u = run(LlmRequest(provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC), "m", "", listOf(HistMsg("user", "hi"))))
-            .filterIsInstance<LlmEvent.Usage>().single()
-        assertEquals(LlmEvent.Usage(47927, 659, 40064, context = 27703, head = 19991, headCached = 19840), u)
+            .filterIsInstance<LlmEvent.Usage>().last()
+        assertEquals(LlmEvent.Usage(47927, 659, 40064, context = 27936, head = 19991, headCached = 19840), u)
+    }
+
+    private fun usageOf(vararg events: String): List<LlmEvent.Usage> {
+        server.enqueue(sse(*events))
+        val seen = mutableListOf<LlmEvent>()
+        runCatching {
+            runBlocking { LlmClient.stream(LlmRequest(provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC), "m", "", listOf(HistMsg("user", "hi")))).collect { seen += it } }
+        }
+        return seen.filterIsInstance<LlmEvent.Usage>()
+    }
+
+    /** 开头没报用量：第一遍的命中率不知道，不能拿累计值冒充；分开报的字段要合起来算 */
+    @Test
+    fun usageWithMissingOrSplitFields() {
+        val search = """data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"s","name":"web_search","input":{"query":"q"}}}"""
+        val stop = """data: {"type":"message_stop"}"""
+        val noStart = usageOf(
+            """data: {"type":"message_start","message":{}}""", search,
+            """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":7863,"cache_read_input_tokens":40064,"output_tokens":659}}""", stop,
+        ).last()
+        assertEquals(LlmEvent.Usage(47927, 659, 40064, head = 0, headCached = 0), noStart)
+        val split = usageOf(
+            """data: {"type":"message_start","message":{"usage":{"input_tokens":100}}}""",
+            """data: {"type":"message_delta","delta":{},"usage":{"cache_read_input_tokens":20}}""",
+            """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":7}}""", stop,
+        ).last()
+        assertEquals(LlmEvent.Usage(120, 7, 20), split)
+    }
+
+    /** 正文写到一半断开：输入已经计费，要记下来 */
+    @Test
+    fun brokenStreamStillReportsInput() {
+        val u = usageOf(
+            """data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":900}}}""",
+            """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"好"}}""",
+        )
+        assertEquals(LlmEvent.Usage(1000, 0, 900), u.single())
     }
 
     /** 达到长度上限会抛异常，但用量要先交出来 */
@@ -74,7 +113,7 @@ class StreamParsingTest {
             runBlocking { LlmClient.stream(LlmRequest(provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC), "m", "", listOf(HistMsg("user", "hi")))).collect { seen += it } }
         }.exceptionOrNull()
         assertTrue((error as LlmException).truncated)
-        assertEquals(LlmEvent.Usage(100, 9), seen.filterIsInstance<LlmEvent.Usage>().single())
+        assertEquals(LlmEvent.Usage(100, 9), seen.filterIsInstance<LlmEvent.Usage>().last())
     }
 
     /** 服务端搜索后，最终 message_delta 的累计用量（含搜索结果、缓存命中）大于 message_start 时以它为准 */
@@ -91,8 +130,8 @@ class StreamParsingTest {
             ),
         )
         val events = run(LlmRequest(provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC), "m", "", listOf(HistMsg("user", "hi"))))
-        // 上下文只算最后一遍：没命中的 3000 都是新内容，提问时的 50 一个都没命中
-        assertEquals(LlmEvent.Usage(5000, 80, 2000, context = 3000, head = 50, headCached = 0), events.filterIsInstance<LlmEvent.Usage>().single())
+        // 没有联网调用就只有一遍，以最后报的为准
+        assertEquals(LlmEvent.Usage(5000, 80, 2000), events.filterIsInstance<LlmEvent.Usage>().last())
     }
 
     @Test
@@ -134,7 +173,7 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}""",
         val call = events.filterIsInstance<LlmEvent.ToolCall>().single()
         assertEquals("tu1", call.id)
         assertEquals("""{"code":"1+1"}""", call.args)
-        assertEquals(LlmEvent.Usage(120, 42), events.filterIsInstance<LlmEvent.Usage>().single())
+        assertEquals(LlmEvent.Usage(120, 42), events.filterIsInstance<LlmEvent.Usage>().last())
 
         val done = events.last() as LlmEvent.Completed
         assertEquals("tool_use", done.stopReason)
@@ -206,7 +245,7 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}""",
         assertEquals("今天杭州晴，最高 18 度", srcs[2].cited)
         assertEquals("[1] 杭州天气预报\nhttps://t.com/hz\n晴", done.getValue("s1").result)
         assertEquals("今日杭州\nhttps://www.sina.cn/a", done.getValue("s2").result)
-        assertEquals(LlmEvent.Usage(10112, 522, 3840, context = 6272, head = 900, headCached = 0), events.filterIsInstance<LlmEvent.Usage>().single())
+        assertEquals(LlmEvent.Usage(10112, 522, 3840, context = 6272, head = 900, headCached = 0), events.filterIsInstance<LlmEvent.Usage>().last())
 
         // 回传：DeepSeek 新联网块原样带上
         val raw = (events.last() as LlmEvent.Completed).raw as JsonArray
@@ -265,7 +304,7 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}""",
         val raw = done.raw as JsonObject
         assertEquals("先算", raw.str("reasoning_content"))
         assertEquals("c1", raw.arr("tool_calls")!!.objects().single().str("id"))
-        assertEquals(LlmEvent.Usage(10, 5), events.filterIsInstance<LlmEvent.Usage>().single())
+        assertEquals(LlmEvent.Usage(10, 5), events.filterIsInstance<LlmEvent.Usage>().last())
 
         val body = parseObj(server.takeRequest().body.readUtf8())!!
         assertEquals("disabled", body.obj("thinking")!!.str("type"))

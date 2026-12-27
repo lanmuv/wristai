@@ -110,5 +110,9 @@ class SearchSessionTest {
         run(other, s) { n, _ -> if (n <= 2) throw bad else ok }
         assertTrue(other.failedOver)
         assertFalse(other.replayRejected)
+        // 前一次请求已经确认坏了，后一次换成客户端搜索也不能忘掉
+        run(fixed, s) { n, _ -> if (n == 1) ok.copy(searchFailed = true) else ok }
+        assertTrue(fixed.failedOver)
+        assertTrue(fixed.replayRejected)
     }
 }

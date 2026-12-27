@@ -101,7 +101,6 @@ object GeminiAdapter : ProtocolAdapter {
         private val text = StringBuilder()
         private val calls = mutableListOf<LlmEvent.ToolCall>()
         private val queries = mutableSetOf<String>()
-        private var usage: LlmEvent.Usage? = null
         private var stop = "STOP"
 
         private fun flushText() {
@@ -116,7 +115,7 @@ object GeminiAdapter : ProtocolAdapter {
             o.obj("error")?.let { throw LlmException(it.str("message") ?: it.toString()) }
             val out = mutableListOf<LlmEvent>()
             o.obj("usageMetadata")?.let { u ->
-                usage = LlmEvent.Usage(
+                out += LlmEvent.Usage(
                     u.int("promptTokenCount") ?: 0, (u.int("candidatesTokenCount") ?: 0) + (u.int("thoughtsTokenCount") ?: 0),
                     u.int("cachedContentTokenCount") ?: 0,
                 )
@@ -167,7 +166,6 @@ object GeminiAdapter : ProtocolAdapter {
             flushText()
             val out = mutableListOf<LlmEvent>()
             out += calls
-            usage?.let { out += it }
             val raw = buildJsonObject {
                 put("role", "model")
                 put("parts", JsonArray(parts.toList()))

@@ -96,8 +96,11 @@ fun AssistantMessage(
                 val tools = StoredTools.decode(row.steps, row.sources)
                 // 展示只要预览，不在组合树里保留工具全文和签名。
                 row.reasoning to StoredTools(
-                    // 生成时进程被杀，停在半路的步骤
-                    tools.steps.map { it.copy(result = "", detail = if (it.detail == "进行中…") "已中断" else it.detail) },
+                    // 停在半路的步骤：没回答完的是中断了；正常结束的只是服务端没有报搜索结果（如 Kimi）
+                    tools.steps.map {
+                        val detail = if (it.detail != "进行中…") it.detail else if (msg.status == MsgStatus.DONE) "" else "已中断"
+                        it.copy(result = "", detail = detail)
+                    },
                     tools.sources.map { it.copy(snippet = "", cited = "") },
                 )
             }

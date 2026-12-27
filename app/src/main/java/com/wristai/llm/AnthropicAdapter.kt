@@ -261,12 +261,16 @@ object AnthropicAdapter : ProtocolAdapter {
         private val blocks = sortedMapOf<Int, Block>()
         private val done = sortedMapOf<Int, Block>()
         private val calls = mutableListOf<LlmEvent.ToolCall>()
-        private var inputTokens = 0
-        private var outputTokens = 0
+        // 输入量分三项上报，各取最后报的值
+        private var freshTokens = 0
         private var cachedTokens = 0
+        private var writtenTokens = 0
+        private var outputTokens = 0
+        private val inputTokens get() = freshTokens + cachedTokens + writtenTokens
         private var headTokens = 0
         private var headCached = 0
-        private var usageSent = false
+        /** 服务端联网调用了几次：每次之后模型都要从头再读一遍 */
+        private var serverCalls = 0
         private var stop = "end_turn"
         private var searchErrors = 0
         private var searchSucceeded = false
@@ -280,6 +284,8 @@ object AnthropicAdapter : ProtocolAdapter {
                     takeUsage(it)
                     headTokens = inputTokens
                     headCached = cachedTokens
+                    // 先交一次：中途断开、停止时，已经计费的输入量不会丢
+                    if (inputTokens > 0) out += usage()
                 }
                 "content_block_start" -> {
                     val idx = o.int("index") ?: return out
@@ -289,6 +295,7 @@ object AnthropicAdapter : ProtocolAdapter {
                     blocks[idx] = b
                     when (type) {
                         "server_tool_use" -> {
+                            serverCalls++
                             // DeepSeek 新工具：调用内容在 content_block_start 里一次给全（带 action / kind）
                             val input = cb.obj("input")
                             val action = input?.str("action")
@@ -384,7 +391,6 @@ object AnthropicAdapter : ProtocolAdapter {
                     o.obj("usage")?.let {
                         takeUsage(it)
                         out += usage()
-                        usageSent = true
                     }
                 }
                 // 过载、限流、内部错误是暂时的：还没输出内容时可以自动重试
@@ -398,19 +404,31 @@ object AnthropicAdapter : ProtocolAdapter {
 
         /**
          * message_start 里的输入量只是发请求时的提示词；服务端搜索把网页结果塞进上下文后，
-         * 最终的 message_delta 才给出累计用量（含搜索结果、缓存命中），所以两处都读、取较大值。
+         * 最终的 message_delta 才给出累计用量（含搜索结果、缓存命中），所以两处都读，以后报的为准。
          */
         private fun takeUsage(u: JsonObject) {
-            val input = (u.int("input_tokens") ?: 0) + (u.int("cache_read_input_tokens") ?: 0) + (u.int("cache_creation_input_tokens") ?: 0)
-            inputTokens = maxOf(inputTokens, input)
-            u.int("cache_read_input_tokens")?.let { cachedTokens = maxOf(cachedTokens, it) }
+            val fresh = u.int("input_tokens")
+            val cached = u.int("cache_read_input_tokens")
+            val written = u.int("cache_creation_input_tokens")
+            // 有的中转在结尾把输入量全报成 0
+            if ((fresh ?: 0) + (cached ?: 0) + (written ?: 0) > 0) {
+                fresh?.let { freshTokens = it }
+                cached?.let { cachedTokens = it }
+                written?.let { writtenTokens = it }
+            }
             u.int("output_tokens")?.let { outputTokens = maxOf(outputTokens, it) }
         }
 
         private fun usage(): LlmEvent.Usage {
-            if (headTokens !in 1 until inputTokens) return LlmEvent.Usage(inputTokens, outputTokens, cachedTokens)
-            // 搜索时每一遍都从头读：没命中的都是新内容，加上开头命中的就是最后的上下文；不会超过后面几遍之和
-            val context = minOf(inputTokens - headTokens, headCached + inputTokens - cachedTokens)
+            // 没有服务端联网就只读了一遍
+            if (serverCalls == 0) return LlmEvent.Usage(inputTokens, outputTokens, cachedTokens)
+            // 开头没有报用量：分不出第一遍，不显示它的命中率
+            if (headTokens == 0) return LlmEvent.Usage(inputTokens, outputTokens, cachedTokens, head = 0, headCached = 0)
+            if (headTokens >= inputTokens) return LlmEvent.Usage(inputTokens, outputTokens, cachedTokens)
+            // 只联网一次就是读了两遍，减掉第一遍就是最后的上下文。次数更多时分不出每一遍，只能估算：
+            // 没命中的都是新内容，加上开头命中的；不会超过后面几遍之和
+            val rest = inputTokens - headTokens
+            val context = if (serverCalls == 1) rest else minOf(rest, headCached + inputTokens - cachedTokens)
             return LlmEvent.Usage(inputTokens, outputTokens, cachedTokens, context, headTokens, headCached)
         }
 
@@ -451,7 +469,6 @@ object AnthropicAdapter : ProtocolAdapter {
             checkFinish(stop, calls.isNotEmpty())
             val out = mutableListOf<LlmEvent>()
             out += calls
-            if (!usageSent && (inputTokens > 0 || outputTokens > 0)) out += usage()
             out += LlmEvent.Completed(
                 rawContent(), if (calls.isNotEmpty()) "tool_use" else stop,
                 searchFailed = searchErrors > 0 && !searchSucceeded,
