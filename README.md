@@ -36,7 +36,16 @@
 
 需要 JDK 17、Android SDK 35、NDK 28.2 和 CMake。版本号在 `version.properties`。debug 签名的包不能覆盖安装正式版，也用不了「腕上浏览器」（它按签名核对调用方）。
 
-`scripts/` 里的脚本依赖作者自己的构建服务器：`remote.sh` 同步源码并编译，`release.sh` 上传到对象存储。签名密钥和存储凭据只在那台服务器上，不进仓库。
+推送到 GitHub 后，[Actions](https://github.com/lanmuv/wristai/actions) 会跑测试并打包；`main` 分支的包还会签名，产物 `signed` 能直接安装。签名密钥放在只有 `main` 能用的 `release` 环境里，其他分支和 PR 的包没有签名。
+
+`scripts/` 里的脚本依赖作者自己的服务器，发布时依次运行：
+
+```sh
+scripts/sign.sh                  # 把当前提交的包取到服务器；不是 main 的包在这里签名
+scripts/release.sh "更新说明"    # 核对后上传到对象存储，应用内更新从那里读取
+```
+
+`remote.sh` 在服务器上直接编译，现在只在做带测试入口的包时用。版本号在 `version.properties`，存储凭据只在服务器上。
 
 ## 许可证
 

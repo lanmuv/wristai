@@ -58,7 +58,9 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = if (signingProps.isNotEmpty()) signingConfigs.getByName("release")
+            // GitHub 上用 -Punsigned 打包，签名由单独的任务完成
+            signingConfig = if (project.hasProperty("unsigned")) null
+            else if (signingProps.isNotEmpty()) signingConfigs.getByName("release")
             else signingConfigs.getByName("debug")
         }
     }
