@@ -40,7 +40,8 @@ class PhoneServer(
         thread(isDaemon = true, name = "phone-page") {
             while (!server.isClosed) {
                 val socket = try { server.accept() } catch (_: IOException) { break }
-                if (!slots.tryAcquire()) { socket.close(); continue }
+                // 关闭的那一刻还可能接到一个连接，不能再答复
+                if (server.isClosed || !slots.tryAcquire()) { socket.close(); continue }
                 thread(isDaemon = true, name = "phone-page-request") {
                     try {
                         socket.use(::serve)
@@ -60,6 +61,7 @@ class PhoneServer(
         socket.soTimeout = 20_000
         val input = BufferedInputStream(socket.getInputStream())
         val lines = readHead(input) ?: return
+        if (server.isClosed) return
         val request = lines.first().split(' ')
         if (request.size < 3) return
         val (method, target) = request

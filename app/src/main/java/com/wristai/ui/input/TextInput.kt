@@ -203,7 +203,9 @@ private fun ImeLayout(
             secret = req.secret,
             hint = req.hint,
             accent = p.accent.toArgb(),
+            // 按钮先占位置，字多时输入框只用剩下的高度，自己滚动
             modifier = Modifier
+                .weight(1f, fill = false)
                 .fillMaxWidth()
                 .heightIn(min = 44.dp, max = 110.dp)
                 .clip(RoundedCornerShape(14.dp))
