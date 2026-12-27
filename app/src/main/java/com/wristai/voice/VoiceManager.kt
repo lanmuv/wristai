@@ -206,7 +206,7 @@ class VoiceManager(private val app: WristApp) {
 
     fun speak(id: Long, text: String, platform: String = settings.tts) {
         stopSpeaking()
-        val sentences = SpeechText.sentences(SpeechText.plain(text))
+        val sentences = SpeechText.sentences(SpeechText.plain(text), hardLimit = if (platform == "tencent") 150 else 240)
         if (sentences.isEmpty()) return
         _speaking.value = id
         val s = settings
@@ -350,13 +350,17 @@ object SpeechText {
         .replace(Regex("[*_~]{1,3}"), "")
         .trim()
 
-    fun sentences(text: String, maxLen: Int = 120): List<String> {
+    fun sentences(text: String, maxLen: Int = 120, hardLimit: Int = maxLen * 2): List<String> {
         val parts = mutableListOf<String>()
         val sb = StringBuilder()
         for (ch in text) {
+            if (sb.length == hardLimit - 1 && ch.isHighSurrogate()) {
+                parts += sb.toString()
+                sb.setLength(0)
+            }
             sb.append(ch)
             val end = ch in "。！？!?；;\n" || (sb.length >= maxLen && ch in "，,、 ")
-            if (end || sb.length >= maxLen * 2) {
+            if (end || sb.length >= hardLimit) {
                 val s = sb.toString().trim()
                 if (s.isNotEmpty()) parts += s
                 sb.setLength(0)

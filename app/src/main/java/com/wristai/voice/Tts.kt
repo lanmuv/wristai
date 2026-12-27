@@ -230,7 +230,7 @@ object TtsEngines {
             else -> ((speed - 1f) / 0.4f * 2f).coerceIn(-2f, 0f)
         }
         val payload = buildJsonObject {
-            put("Text", text.take(150))
+            put("Text", text)
             put("SessionId", UUID.randomUUID().toString())
             put("VoiceType", voice.toLongOrNull() ?: 101001)
             put("Codec", "mp3")
