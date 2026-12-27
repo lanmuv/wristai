@@ -123,7 +123,7 @@ object AnthropicAdapter : ProtocolAdapter {
         }
         return Request.Builder()
             .url(messagesUrl(p.baseUrl))
-            .header("x-api-key", p.apiKey)
+            .credentialHeader("x-api-key", p.apiKey)
             .header("anthropic-version", "2023-06-01")
             .header("Accept", "text/event-stream")
             .post(body.toString().toRequestBody(Http.JSON_MEDIA))
@@ -462,7 +462,7 @@ object AnthropicAdapter : ProtocolAdapter {
 
     override fun modelsRequest(p: ProviderConfig): Request = Request.Builder()
         .url(messagesUrl(p.baseUrl).removeSuffix("/messages") + "/models")
-        .header("x-api-key", p.apiKey)
+        .credentialHeader("x-api-key", p.apiKey)
         .header("anthropic-version", "2023-06-01")
         .get()
         .build()

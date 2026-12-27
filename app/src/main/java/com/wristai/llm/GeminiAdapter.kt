@@ -85,7 +85,7 @@ object GeminiAdapter : ProtocolAdapter {
         }
         return Request.Builder()
             .url(Http.joinUrl(p.baseUrl, "models/${req.model}:streamGenerateContent?alt=sse"))
-            .header("x-goog-api-key", p.apiKey)
+            .credentialHeader("x-goog-api-key", p.apiKey)
             .header("Accept", "text/event-stream")
             .post(body.toString().toRequestBody(Http.JSON_MEDIA))
             .build()
@@ -179,7 +179,7 @@ object GeminiAdapter : ProtocolAdapter {
 
     override fun modelsRequest(p: ProviderConfig): Request = Request.Builder()
         .url(Http.joinUrl(p.baseUrl, "models?pageSize=200"))
-        .header("x-goog-api-key", p.apiKey)
+        .credentialHeader("x-goog-api-key", p.apiKey)
         .get()
         .build()
 

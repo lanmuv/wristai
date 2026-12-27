@@ -1,5 +1,6 @@
 package com.wristai.ui.settings
 
+import kotlinx.coroutines.flow.catch
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -36,7 +37,7 @@ fun SettingsScreen(active: Boolean) {
     val app = WristApp.instance
     val s = LocalSettings.current
     val overlays = LocalOverlays.current
-    val memCount by remember { app.db.memories().observeAll() }.collectAsState(emptyList())
+    val memCount by remember { app.db.memories().observeAll().catch { notify("读取记忆失败") } }.collectAsState(emptyList())
     val state = rememberScalingLazyListState(initialCenterItemIndex = 0)
     // 从系统的安装、卸载页面回来时更新
     var engineReady by remember { mutableStateOf(WebEngine.isReady()) }
@@ -68,7 +69,7 @@ fun SettingsScreen(active: Boolean) {
             item {
                 val p = s.provider
                 val sub = when {
-                    s.search.mode == SearchMode.OFF -> "关闭"
+                    s.search.mode == SearchMode.OFF -> "关闭搜索"
                     p != null && Caps.nativeSearch(p) && s.search.mode != SearchMode.CLIENT -> "${s.search.mode.label} · ${Caps.nativeSearchName(p)}"
                     SearchClient.configured(s) -> "${s.search.mode.label} · ${SearchClient.active(s)?.label}"
                     else -> "${s.search.mode.label} · 当前模型无原生搜索"

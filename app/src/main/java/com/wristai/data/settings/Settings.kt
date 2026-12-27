@@ -59,7 +59,7 @@ data class ProviderConfig(
 /** 联网搜索模式 */
 @Serializable
 enum class SearchMode(val label: String) {
-    OFF("关闭"),
+    OFF("关闭搜索"),
     AUTO("自动"),
     NATIVE("仅原生"),
     CLIENT("仅第三方"),
@@ -222,6 +222,18 @@ data class AppSettings(
             )
         }
         return s.copy(v = CURRENT_VERSION)
+    }
+
+    fun withoutProvider(id: String): AppSettings {
+        val rest = providers.filter { it.id != id }
+        val next = rest.firstOrNull { it.enabled }
+        return copy(
+            providers = rest,
+            providerId = if (providerId == id) next?.id.orEmpty() else providerId,
+            model = if (providerId == id) next?.models?.firstOrNull().orEmpty() else model,
+            auxProviderId = if (auxProviderId == id) "" else auxProviderId,
+            auxModel = if (auxProviderId == id) "" else auxModel,
+        )
     }
 
     fun auxTarget(): Pair<ProviderConfig, String>? {

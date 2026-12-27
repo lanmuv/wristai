@@ -1,5 +1,6 @@
 package com.wristai.voice
 
+import com.wristai.llm.credentialHeader
 import android.util.Base64
 import com.wristai.llm.Http
 import com.wristai.llm.LlmException
@@ -60,7 +61,7 @@ class DashscopeRealtimeStt(
         val sep = if ('?' in url) '&' else '?'
         val req = Request.Builder()
             .url("$url${sep}model=$model")
-            .header("Authorization", "Bearer $apiKey")
+            .credentialHeader("Authorization", "Bearer $apiKey")
             .header("OpenAI-Beta", "realtime=v1")
             .build()
         ws = client.newWebSocket(req, object : WebSocketListener() {

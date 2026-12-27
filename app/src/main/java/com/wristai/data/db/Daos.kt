@@ -68,7 +68,10 @@ interface SessionDao {
 
 data class ToolRow(val id: Long, val steps: String, val sources: String)
 data class MessageDetails(val reasoning: String, val steps: String, val sources: String)
-data class ExportRow(val id: Long, val role: String, val content: String, val reasoning: String, val createdAt: Long)
+data class ExportRow(
+    val id: Long, val role: String, val content: String, val reasoning: String, val createdAt: Long,
+    val status: Int, val sources: String,
+)
 data class MessageWeight(val id: Long, val chars: Int, val replayBytes: Int)
 data class UserExcerpt(val id: Long, val content: String)
 
@@ -118,7 +121,7 @@ interface MessageDao {
     @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE id = :id)")
     suspend fun exists(id: Long): Boolean
 
-    @Query("SELECT id, role, content, reasoning, createdAt FROM messages WHERE sessionId = :sid ORDER BY id")
+    @Query("SELECT id, role, content, reasoning, createdAt, status, sources FROM messages WHERE sessionId = :sid ORDER BY id")
     suspend fun exportRows(sid: Long): List<ExportRow>
 
     /** 把会话里 id <= upTo 的消息（不含生成中的）复制到另一个会话，顺序不变 */
@@ -142,7 +145,7 @@ interface MessageDao {
     suspend fun insert(m: MessageEntity): Long
 
     @Insert
-    suspend fun insertAll(m: List<MessageEntity>)
+    suspend fun insertAll(m: List<MessageEntity>): List<Long>
 
     @Update
     suspend fun update(m: MessageEntity)
@@ -202,6 +205,14 @@ interface ReplayDao {
     suspend fun deleteBefore(before: Long)
 }
 
+/** 清除记忆或关掉自动提取后，旧请求即使返回也不能写回。 */
+internal object MemoryExtraction {
+    const val LIMIT = 150
+    private val revision = java.util.concurrent.atomic.AtomicLong()
+    fun invalidate() { revision.incrementAndGet() }
+    fun current() = revision.get()
+}
+
 @Dao
 interface MemoryDao {
     @Query("SELECT * FROM memories ORDER BY id DESC")
@@ -213,14 +224,33 @@ interface MemoryDao {
     @Insert
     suspend fun insert(m: MemoryEntity): Long
 
+    @Transaction
+    suspend fun add(m: MemoryEntity): Long {
+        val id = insert(m)
+        trim(MemoryExtraction.LIMIT)
+        return id
+    }
+
     @Update
     suspend fun update(m: MemoryEntity)
 
     @Query("DELETE FROM memories WHERE id = :id")
-    suspend fun delete(id: Long)
+    suspend fun deleteRow(id: Long)
 
     @Query("DELETE FROM memories")
-    suspend fun clear()
+    suspend fun deleteAll()
+
+    @Transaction
+    suspend fun delete(id: Long) {
+        MemoryExtraction.invalidate()
+        deleteRow(id)
+    }
+
+    @Transaction
+    suspend fun clear() {
+        MemoryExtraction.invalidate()
+        deleteAll()
+    }
 
     /** 只保留最新的 keep 条 */
     @Query("DELETE FROM memories WHERE id NOT IN (SELECT id FROM memories ORDER BY id DESC LIMIT :keep)")

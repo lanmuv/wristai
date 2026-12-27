@@ -34,6 +34,26 @@ class SearchFallbackTest {
     }
 
     @Test
+    fun credentialsStayOnTheirOrigin() {
+        val s = AppSettings(providers = listOf(Presets.defaultProviders().first().copy(apiKey = "model")))
+        val ds = SearchEngine.DEEPSEEK
+        assertEquals("model", SearchClient.keyOf(s))
+        okhttp3.mockwebserver.MockWebServer().use { server ->
+            val custom = server.url("/").toString()
+            val moved = s.copy(search = SearchSettings(urls = mapOf(ds.name to custom)))
+            assertFalse(SearchClient.ready(moved, ds))
+            assertEquals("", SearchClient.keyOf(moved))
+            for (engine in listOf(SearchEngine.TAVILY, SearchEngine.EXA, SearchEngine.JINA)) {
+                val cfg = SearchSettings(keys = mapOf(engine.name to "search"))
+                assertEquals("search", SearchClient.readerKey(s.copy(search = cfg), engine))
+                val other = s.copy(search = cfg.copy(urls = mapOf(engine.name to custom)))
+                assertEquals("", SearchClient.readerKey(other, engine))
+                assertEquals("search", SearchClient.keyOf(other, engine))
+            }
+        }
+    }
+
+    @Test
     fun nothingConfigured() {
         val s = AppSettings(providers = emptyList(), search = SearchSettings(engine = SearchEngine.TAVILY))
         assertFalse(SearchClient.configured(s))

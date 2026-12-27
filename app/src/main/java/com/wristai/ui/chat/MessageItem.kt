@@ -38,6 +38,7 @@ import com.wristai.data.db.MessageEntity
 import com.wristai.data.db.MsgStatus
 import com.wristai.WristApp
 import com.wristai.agent.StoredTools
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.wristai.llm.Source
@@ -83,7 +84,14 @@ fun AssistantMessage(
     val content = live?.content ?: msg.content
     val details by produceState<Pair<String, StoredTools>?>(null, msg.id, msg.status, live != null) {
         if (live == null && msg.status != MsgStatus.STREAMING) {
-            val row = WristApp.instance.db.messages().details(msg.id)
+            val row = try {
+                WristApp.instance.db.messages().details(msg.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                WristApp.instance.engine.notify("读取消息详情失败")
+                return@produceState
+            }
             if (row != null) value = withContext(Dispatchers.Default) {
                 val tools = StoredTools.decode(row.steps, row.sources)
                 // 展示只要预览，不在组合树里保留工具全文和签名。

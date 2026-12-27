@@ -1,5 +1,6 @@
 package com.wristai.ui.sessions
 
+import kotlinx.coroutines.flow.catch
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -43,7 +44,7 @@ fun SessionsScreen(active: Boolean, onOpened: () -> Unit) {
     val app = WristApp.instance
     val engine = app.engine
     val overlays = LocalOverlays.current
-    val sessions by remember { app.db.sessions().observeAll() }.collectAsState(emptyList())
+    val sessions by remember { app.db.sessions().observeAll().catch { engine.notify("读取会话列表失败") } }.collectAsState(emptyList())
     val current by engine.sessionId.collectAsState()
     var query by remember { mutableStateOf("") }
     val shown = if (query.isBlank()) sessions else sessions.filter { it.title.contains(query, ignoreCase = true) }

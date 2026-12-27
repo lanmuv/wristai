@@ -16,9 +16,16 @@ import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.Response
 import okio.BufferedSource
 import java.util.concurrent.TimeUnit
+
+/** 在 OkHttp 校验前拦截，避免异常文本包含密钥。 */
+internal fun Request.Builder.credentialHeader(name: String, value: String): Request.Builder {
+    if (value.any { it !in ' '..'~' }) throw LlmException("请检查 API Key，不能包含换行或非英文符号")
+    return header(name, value)
+}
 
 object Http {
     val json = Json {

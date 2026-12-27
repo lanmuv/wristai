@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -61,6 +62,7 @@ import com.wristai.ui.common.MenuItem
 import com.wristai.ui.common.Pill
 import com.wristai.ui.common.RoundButton
 import com.wristai.ui.common.WIcons
+import com.wristai.ui.common.confirm
 import com.wristai.ui.common.crownScroll
 import com.wristai.ui.common.horizontalScrollContained
 import com.wristai.ui.common.menu
@@ -70,12 +72,21 @@ import com.wristai.ui.theme.LocalAccentBrush
 import com.wristai.ui.theme.LocalPalette
 import com.wristai.ui.theme.WColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
+
+internal fun restartWarningCount(messages: List<MessageEntity>, message: MessageEntity): Int {
+    val index = messages.indexOfFirst { it.id == message.id }
+    if (index < 0) return 0
+    val count = messages.lastIndex - index
+    // 最后一问及其回答算同一轮。
+    return if (count == 1 && message.role == "user" && messages.last().role == "assistant") 0 else count
+}
 
 @Composable
 fun ChatScreen(active: Boolean) {
@@ -88,15 +99,20 @@ fun ChatScreen(active: Boolean) {
     val p = LocalPalette.current
 
     val sid by engine.sessionId.collectAsState()
-    val messages by remember(sid) {
-        if (sid == 0L) flowOf(emptyList()) else app.db.messages().observe(sid).distinctUntilChanged()
-    }.collectAsState(emptyList())
-    val session by remember(sid) {
-        if (sid == 0L) flowOf(null) else app.db.sessions().observe(sid).distinctUntilChanged()
-    }.collectAsState(null)
+    val messages by key(sid) {
+        remember(sid) {
+            if (sid == 0L) flowOf(emptyList()) else app.db.messages().observe(sid).distinctUntilChanged().catch { engine.notify("读取会话失败") }
+        }.collectAsState(emptyList())
+    }
+    val session by key(sid) {
+        remember(sid) {
+            if (sid == 0L) flowOf(null) else app.db.sessions().observe(sid).distinctUntilChanged().catch { engine.notify("读取会话失败") }
+        }.collectAsState(null)
+    }
     // 流式内容每 0.1 秒变一次：整页只关心「哪条在生成」，具体内容只在那一条里读取，其余消息不跟着重组
     val liveState = engine.live.collectAsState()
     val liveId by remember { derivedStateOf { liveState.value?.messageId } }
+    val otherSession by remember(sid) { derivedStateOf { liveState.value?.sessionId?.takeIf { it != sid } } }
     val ask by engine.ask.collectAsState()
     val busy by engine.busy.collectAsState()
     val speaking by app.voice.speaking.collectAsState()
@@ -106,9 +122,9 @@ fun ChatScreen(active: Boolean) {
             ?.let { runCatching { Http.json.decodeFromString(ListSerializer(String.serializer()), it) }.getOrNull() }
             .orEmpty()
     }
-    val listState = rememberLazyListState()
+    val listState = key(sid) { rememberLazyListState() }
     val scope = rememberCoroutineScope()
-    val atBottom by remember { derivedStateOf { listState.firstVisibleItemIndex <= 1 } }
+    val atBottom by remember(listState) { derivedStateOf { !listState.canScrollBackward } }
 
     // 后台预热最近消息的 Markdown：滑动时直接命中缓存，不在 UI 线程现解析
     val accent = p.accent
@@ -134,9 +150,9 @@ fun ChatScreen(active: Boolean) {
         onDispose { lifecycle.removeObserver(observer) }
     }
 
-    // 新消息出现时，如果本来就在底部附近，跟随到底部
+    // 发送或追问时，即使刚往上翻过也跟随新消息。
     LaunchedEffect(messages.size, sid) {
-        if (listState.firstVisibleItemIndex <= 3) listState.animateScrollToItem(0)
+        if (atBottom || busy) listState.animateScrollToItem(0)
     }
 
     fun copy(text: String) {
@@ -145,12 +161,18 @@ fun ChatScreen(active: Boolean) {
         engine.notify("已复制")
     }
 
+    fun restart(m: MessageEntity, action: () -> Unit) {
+        val count = restartWarningCount(messages, m)
+        if (count == 0) action()
+        else overlays.confirm("会删掉后面的 $count 条消息，继续？", yes = "继续", danger = true, onYes = action)
+    }
+
     fun userMenu(m: MessageEntity) = overlays.menu(
         null,
         listOf(
-            MenuItem("重试") { engine.retryFrom(m.id) },
+            MenuItem("重试") { restart(m) { engine.retryFrom(m.id) } },
             MenuItem("编辑后重发") {
-                overlays.input(TextRequest("编辑消息", initial = m.content) { t -> engine.editAndResend(m.id, t) })
+                overlays.input(TextRequest("编辑消息", initial = m.content) { t -> if (t.isNotBlank()) restart(m) { engine.editAndResend(m.id, t) } })
             },
             MenuItem("复制") { copy(m.content) },
             MenuItem("朗读") { app.voice.speak(m.id, m.content) },
@@ -161,7 +183,7 @@ fun ChatScreen(active: Boolean) {
     fun assistantMenu(m: MessageEntity) = overlays.menu(
         null,
         listOf(
-            MenuItem("重新生成") { engine.regenerate(m.id) },
+            MenuItem("重新生成") { restart(m) { engine.regenerate(m.id) } },
             MenuItem("朗读") { app.voice.speak(m.id, m.content) },
             MenuItem("复制") { copy(m.content) },
             MenuItem("从这里分支") { engine.branchFrom(m.id) },
@@ -180,6 +202,13 @@ fun ChatScreen(active: Boolean) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item(key = "input") {
+                otherSession?.let { other ->
+                    Text(
+                        "另一个会话正在回答，点此返回",
+                        color = p.accent, fontSize = 11.sp, textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().clickable { engine.openSession(other) }.padding(vertical = 6.dp),
+                    )
+                }
                 InputBar(
                     busy = busy,
                     onMic = { Actions.voiceAsk(overlays, perms) },
@@ -220,7 +249,7 @@ fun ChatScreen(active: Boolean) {
                         live = if (m.id == liveId) liveState.value?.takeIf { it.messageId == m.id } else null,
                         speaking = speaking == m.id,
                         onSpeak = { app.voice.toggleSpeak(m.id, m.content) },
-                        onRetry = { engine.regenerate(m.id) },
+                        onRetry = { restart(m) { engine.regenerate(m.id) } },
                         onLongClick = { assistantMenu(m) },
                     )
                 }

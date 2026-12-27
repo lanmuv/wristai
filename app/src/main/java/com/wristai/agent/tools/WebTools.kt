@@ -1,5 +1,6 @@
 package com.wristai.agent.tools
 
+import com.wristai.llm.credentialHeader
 import com.wristai.agent.AgentTool
 import com.wristai.agent.ToolContext
 import com.wristai.agent.ToolOutput
@@ -85,9 +86,9 @@ s.len=len;return null;})()"""
         if (!s.agent.deepseekFetch) return emptyList()
         val all = buildList {
             s.deepseekKey.takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.DEEPSEEK to Reader("DeepSeek") { deepseekFetch(it, k) }) }
-            SearchClient.ownKey(s, SearchEngine.TAVILY).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.TAVILY to Reader("Tavily") { tavilyExtract(it, k) }) }
-            SearchClient.ownKey(s, SearchEngine.EXA).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.EXA to Reader("Exa") { exaContents(it, k) }) }
-            SearchClient.ownKey(s, SearchEngine.JINA).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.JINA to Reader("Jina") { jinaRead(it, k) }) }
+            SearchClient.readerKey(s, SearchEngine.TAVILY).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.TAVILY to Reader("Tavily") { tavilyExtract(it, k) }) }
+            SearchClient.readerKey(s, SearchEngine.EXA).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.EXA to Reader("Exa") { exaContents(it, k) }) }
+            SearchClient.readerKey(s, SearchEngine.JINA).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.JINA to Reader("Jina") { jinaRead(it, k) }) }
         }
         return all.sortedBy { if (it.first == s.search.engine) 0 else 1 }.map { it.second }
     }
@@ -199,7 +200,7 @@ s.len=len;return null;})()"""
 
     /** DeepSeek Fetch API：服务端抓取并转成 Markdown（含图片链接）。拿不到正文时返回 null，交给下一个 */
     private suspend fun deepseekFetch(url: String, key: String): ToolOutput? {
-        val req = Request.Builder().url(DEEPSEEK_FETCH).header("Authorization", "Bearer $key")
+        val req = Request.Builder().url(DEEPSEEK_FETCH).credentialHeader("Authorization", "Bearer $key")
             .post(buildJsonObject { put("url", url) }.toString().toRequestBody(Http.JSON_MEDIA)).build()
         val o = callJson(req) ?: return null
         return page(url, o.str("title"), o.str("content"))
@@ -207,7 +208,7 @@ s.len=len;return null;})()"""
 
     /** Tavily Extract：返回 Markdown 正文（raw_content） */
     internal suspend fun tavilyExtract(url: String, key: String): ToolOutput? {
-        val req = Request.Builder().url(TAVILY_EXTRACT).header("Authorization", "Bearer $key")
+        val req = Request.Builder().url(TAVILY_EXTRACT).credentialHeader("Authorization", "Bearer $key")
             .post(buildJsonObject { putJsonArray("urls") { add(JsonPrimitive(url)) } }.toString().toRequestBody(Http.JSON_MEDIA)).build()
         val r = callJson(req)?.arr("results")?.objects()?.firstOrNull() ?: return null
         return page(url, r.str("title"), r.str("raw_content"))
@@ -215,7 +216,7 @@ s.len=len;return null;})()"""
 
     /** Exa Contents：返回正文文本（有缓存，取不到时 Exa 会实时抓取） */
     internal suspend fun exaContents(url: String, key: String): ToolOutput? {
-        val req = Request.Builder().url(EXA_CONTENTS).header("x-api-key", key)
+        val req = Request.Builder().url(EXA_CONTENTS).credentialHeader("x-api-key", key)
             .post(
                 buildJsonObject {
                     putJsonArray("urls") { add(JsonPrimitive(url)) }
@@ -229,7 +230,7 @@ s.len=len;return null;})()"""
     /** Jina Reader：r.jina.ai/<网址>，返回 Markdown */
     internal suspend fun jinaRead(url: String, key: String): ToolOutput? {
         val req = Request.Builder().url(JINA_READER + url)
-            .header("Authorization", "Bearer $key")
+            .credentialHeader("Authorization", "Bearer $key")
             .header("Accept", "application/json")
             .build()
         val d = callJson(req)?.obj("data") ?: return null
