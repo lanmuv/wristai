@@ -34,7 +34,7 @@ class PhoneServer(
     private val server = ServerSocket(0, 8, host)
     private val slots = Semaphore(4)
 
-    val url get() = "http://${host.hostAddress}:${server.localPort}/$key"
+    val url = "http://${host.hostAddress}:${server.localPort}/$key"
 
     fun open() = apply {
         thread(isDaemon = true, name = "phone-page") {
