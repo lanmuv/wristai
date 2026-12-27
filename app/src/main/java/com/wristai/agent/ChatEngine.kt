@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.room.withTransaction
 import com.wristai.WristApp
+import com.wristai.data.db.MemoryExtraction
 import com.wristai.data.db.MessageEntity
 import com.wristai.data.db.MsgStatus
 import com.wristai.data.db.ReplayEntity
@@ -302,6 +303,7 @@ class ChatEngine(private val app: WristApp) {
 
     private suspend fun generate(sid: Long, myGen: Long, s: AppSettings) {
         val provider = s.provider
+        val memoryRevision = MemoryExtraction.current()
         currentCoroutineContext().ensureActive()
         // 插入已提交但恢复协程前收到取消时，也要拿到 id，才能写回 STOPPED。
         val asstId = withContext(NonCancellable) {
@@ -415,7 +417,7 @@ class ChatEngine(private val app: WristApp) {
         if (done.status == MsgStatus.DONE) withContext(Dispatchers.Main.immediate) {
             tasks.publish(myGen) {
                 _finished.tryEmit(done)
-                launchPostTasks(sid, done, s)
+                launchPostTasks(sid, done, s, memoryRevision)
             }
         }
     }
@@ -604,12 +606,12 @@ class ChatEngine(private val app: WristApp) {
     // 主线程管理，每个会话只保留最新回答的辅助任务。SQL 写入还会再次核实回答身份。
     private val postJobs = mutableMapOf<Long, Job>()
 
-    private fun launchPostTasks(sid: Long, answer: MessageEntity, s: AppSettings) {
+    private fun launchPostTasks(sid: Long, answer: MessageEntity, s: AppSettings, memoryRevision: Long) {
         postJobs.remove(sid)?.cancel()
         val (p, model) = s.auxTarget() ?: return
         val task = scope.launch(Dispatchers.Default) {
             try {
-                runPostTasks(sid, answer, s, p, model)
+                runPostTasks(sid, answer, s, p, model, memoryRevision)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -622,7 +624,7 @@ class ChatEngine(private val app: WristApp) {
         }
     }
 
-    private suspend fun runPostTasks(sid: Long, answer: MessageEntity, s: AppSettings, p: ProviderConfig, model: String) {
+    private suspend fun runPostTasks(sid: Long, answer: MessageEntity, s: AppSettings, p: ProviderConfig, model: String, memoryRevision: Long) {
         if (!db.messages().exists(answer.id)) return
         val user = db.messages().previousUser(sid, answer.id) ?: return
         val lastUser = user.content
@@ -652,19 +654,23 @@ class ChatEngine(private val app: WristApp) {
                 Log.w(TAG, "追问建议失败", it)
             }
         }
-        if (s.agent.memory && s.agent.autoMemory) {
+        fun canExtract() = memoryRevision == MemoryExtraction.current() &&
+            settings.current.agent.let { it.memory && it.autoMemory }
+        if (s.agent.memory && s.agent.autoMemory && canExtract()) {
             runCatching {
                 val existing = db.memories().all().joinToString("\n") { "- ${it.text}" }.ifBlank { "（暂无）" }
                 val out = aux(p, model, Prompts.MEMORY_EXTRACT, "已有记忆：\n$existing\n\n本轮对话：\n$exchange", 200)
                 db.withTransaction {
                     if (!db.messages().exists(answer.id) || !db.messages().exists(user.id)) return@withTransaction
+                    if (!canExtract()) return@withTransaction
                     val known = db.memories().all().map { it.text }
                     out.lines().map { it.trim().trimStart('-', '•', '*', ' ') }
                         .filter { it.isNotBlank() && it != "无" && it.length <= 60 }
                         .filter { t -> known.none { k -> k.contains(t) || t.contains(k) } }
                         .take(3)
                         .forEach { db.memories().insert(com.wristai.data.db.MemoryEntity(text = it)) }
-                    db.memories().trim(MAX_MEMORIES)
+                    db.memories().trim(MemoryExtraction.LIMIT)
+                    if (!canExtract()) throw CancellationException()
                 }
             }.onFailure {
                 if (it is CancellationException) throw it
@@ -1004,9 +1010,6 @@ class ChatEngine(private val app: WristApp) {
 
         /** 原始消息保留多久：DeepSeek 的缓存闲置几小时到几天就清了 */
         private const val REPLAY_KEEP_MS = 7 * 24 * 3600_000L
-
-        /** 自动提取的记忆只保留最新这么多条，避免系统提示词越积越长 */
-        const val MAX_MEMORIES = 150
 
         /** 工具结果在库里保留的长度（给后续对话回传用；读网页本身最多 3 万字，基本是全文） */
         const val TOOL_RESULT_KEEP = 40_000

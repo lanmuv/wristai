@@ -144,7 +144,7 @@ object MemorySaveTool : AgentTool {
     override suspend fun run(args: JsonObject, ctx: ToolContext): ToolOutput {
         val fact = args.argStr("fact").trim().take(200)
         if (fact.isEmpty()) return ToolOutput("内容为空", isError = true)
-        val id = ctx.memories.insert(MemoryEntity(text = fact))
+        val id = ctx.memories.add(MemoryEntity(text = fact))
         return ToolOutput("已记住（编号 $id）", summary = fact.take(40))
     }
 

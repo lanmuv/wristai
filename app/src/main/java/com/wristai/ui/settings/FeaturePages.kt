@@ -241,7 +241,7 @@ fun MemoryPage(overlays: Overlays) {
         item {
             ItemCard("添加记忆", icon = WIcons.Plus) {
                 overlays.input(TextRequest("关于你的一条信息", hint = "例如：我住在杭州") { t ->
-                    if (t.isNotBlank()) scope.launch { app.db.memories().insert(MemoryEntity(text = t.trim())) }
+                    if (t.isNotBlank()) scope.launch { app.db.memories().add(MemoryEntity(text = t.trim())) }
                 })
             }
         }

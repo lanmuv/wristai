@@ -194,6 +194,14 @@ interface ReplayDao {
     suspend fun deleteBefore(before: Long)
 }
 
+/** 清除记忆或关掉自动提取后，旧请求即使返回也不能写回。 */
+internal object MemoryExtraction {
+    const val LIMIT = 150
+    private val revision = java.util.concurrent.atomic.AtomicLong()
+    fun invalidate() { revision.incrementAndGet() }
+    fun current() = revision.get()
+}
+
 @Dao
 interface MemoryDao {
     @Query("SELECT * FROM memories ORDER BY id DESC")
@@ -205,14 +213,33 @@ interface MemoryDao {
     @Insert
     suspend fun insert(m: MemoryEntity): Long
 
+    @Transaction
+    suspend fun add(m: MemoryEntity): Long {
+        val id = insert(m)
+        trim(MemoryExtraction.LIMIT)
+        return id
+    }
+
     @Update
     suspend fun update(m: MemoryEntity)
 
     @Query("DELETE FROM memories WHERE id = :id")
-    suspend fun delete(id: Long)
+    suspend fun deleteRow(id: Long)
 
     @Query("DELETE FROM memories")
-    suspend fun clear()
+    suspend fun deleteAll()
+
+    @Transaction
+    suspend fun delete(id: Long) {
+        MemoryExtraction.invalidate()
+        deleteRow(id)
+    }
+
+    @Transaction
+    suspend fun clear() {
+        MemoryExtraction.invalidate()
+        deleteAll()
+    }
 
     /** 只保留最新的 keep 条 */
     @Query("DELETE FROM memories WHERE id NOT IN (SELECT id FROM memories ORDER BY id DESC LIMIT :keep)")

@@ -2,6 +2,7 @@ package com.wristai.data.settings
 
 import android.content.Context
 import android.util.Log
+import com.wristai.data.db.MemoryExtraction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +53,7 @@ class SettingsRepo(context: Context, private val scope: CoroutineScope) {
     }
 
     private fun persist() {
+        if (!current.agent.memory || !current.agent.autoMemory) MemoryExtraction.invalidate()
         scope.launch(Dispatchers.IO) {
             writeLock.withLock {
                 try {
