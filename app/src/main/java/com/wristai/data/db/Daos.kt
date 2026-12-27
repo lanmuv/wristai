@@ -68,7 +68,10 @@ interface SessionDao {
 
 data class ToolRow(val id: Long, val steps: String, val sources: String)
 data class MessageDetails(val reasoning: String, val steps: String, val sources: String)
-data class ExportRow(val id: Long, val role: String, val content: String, val reasoning: String, val createdAt: Long)
+data class ExportRow(
+    val id: Long, val role: String, val content: String, val reasoning: String, val createdAt: Long,
+    val status: Int, val sources: String,
+)
 data class UserExcerpt(val id: Long, val content: String)
 
 // 兼容旧版的超大记录，避免一次把超出 CursorWindow 的工具 JSON 搬到应用进程。
@@ -112,7 +115,7 @@ interface MessageDao {
     @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE id = :id)")
     suspend fun exists(id: Long): Boolean
 
-    @Query("SELECT id, role, content, reasoning, createdAt FROM messages WHERE sessionId = :sid ORDER BY id")
+    @Query("SELECT id, role, content, reasoning, createdAt, status, sources FROM messages WHERE sessionId = :sid ORDER BY id")
     suspend fun exportRows(sid: Long): List<ExportRow>
 
     /** 把会话里 id <= upTo 的消息（不含生成中的）复制到另一个会话，顺序不变 */
@@ -136,7 +139,7 @@ interface MessageDao {
     suspend fun insert(m: MessageEntity): Long
 
     @Insert
-    suspend fun insertAll(m: List<MessageEntity>)
+    suspend fun insertAll(m: List<MessageEntity>): List<Long>
 
     @Update
     suspend fun update(m: MessageEntity)

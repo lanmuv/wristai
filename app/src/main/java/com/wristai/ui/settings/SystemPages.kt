@@ -11,10 +11,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.room.withTransaction
 import com.wristai.BuildConfig
 import com.wristai.agent.js.QuickJs
 import com.wristai.agent.tools.DeviceTool
 import com.wristai.data.db.MessageEntity
+import com.wristai.data.db.MsgStatus
 import com.wristai.data.db.SessionEntity
 import com.wristai.data.settings.VoiceSettings
 import com.wristai.llm.Http
@@ -35,6 +37,7 @@ import com.wristai.ui.input.input
 import com.wristai.ui.theme.Palettes
 import com.wristai.update.Updater
 import com.wristai.voice.VoicePlatforms
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -187,13 +190,36 @@ fun GeneralPage(overlays: Overlays) {
 }
 
 @Serializable
-private data class SessionExport(val session: SessionEntityDto, val messages: List<MessageDto>)
+internal data class SessionExport(val session: SessionEntityDto, val messages: List<MessageDto>)
 
 @Serializable
-private data class SessionEntityDto(val title: String, val starred: Boolean, val createdAt: Long, val summary: String)
+internal data class SessionEntityDto(
+    val title: String, val starred: Boolean, val createdAt: Long, val summary: String,
+    val summaryIndex: Int = -1,
+) {
+    fun restoredBoundary(ids: List<Long>) = ids.getOrNull(summaryIndex)?.takeIf { summary.isNotBlank() }
+}
 
 @Serializable
-private data class MessageDto(val role: String, val content: String, val reasoning: String, val createdAt: Long)
+internal data class MessageDto(
+    val role: String, val content: String, val reasoning: String, val createdAt: Long,
+    val status: Int = MsgStatus.DONE, val sources: String = "",
+) {
+    fun restore(sid: Long) = MessageEntity(
+        sessionId = sid, role = role, content = content, reasoning = reasoning, createdAt = createdAt,
+        status = if (status == MsgStatus.STREAMING) MsgStatus.STOPPED else status, sources = sources,
+    )
+}
+
+internal fun File.writeBackup(text: String) {
+    val temp = File.createTempFile("backup-", ".tmp", parentFile)
+    try {
+        temp.outputStream().use { it.write(text.toByteArray()); it.fd.sync() }
+        check(temp.renameTo(this)) { "备份文件替换失败" }
+    } finally {
+        temp.delete()
+    }
+}
 
 @Composable
 fun BackupPage(overlays: Overlays) {
@@ -202,74 +228,88 @@ fun BackupPage(overlays: Overlays) {
     val dir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
     val settingsFile = File(dir, "wristai-settings.json")
     val chatsFile = File(dir, "wristai-chats.json")
+    var busy by remember { mutableStateOf(false) }
+
+    fun backup(action: String, work: suspend () -> String) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                notify(withContext(Dispatchers.IO) { work() })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                notify("${action}失败：${e.message}")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     Page("备份与恢复") {
         item { Hint("文件位置：${dir.absolutePath}\n可用 adb pull / push 在电脑上备份") }
         item {
-            ActionButton("导出设置") {
+            ActionButton("导出设置", enabled = !busy) {
                 overlays.confirm("导出的文件包含明文 API Key，请妥善保管。继续？") {
-                    scope.launch {
-                        runCatching { withContext(Dispatchers.IO) { settingsFile.writeText(app.settings.exportJson()) } }
-                            .onSuccess { notify("已导出到 ${settingsFile.name}") }
-                            .onFailure { notify("导出失败：${it.message}") }
+                    backup("导出") {
+                        settingsFile.writeBackup(app.settings.exportJson())
+                        "已导出到 ${settingsFile.name}"
                     }
                 }
             }
         }
         item {
-            ActionButton("导入设置") {
+            ActionButton("导入设置", enabled = !busy) {
                 if (!settingsFile.exists()) {
                     notify("没有找到 ${settingsFile.name}")
                     return@ActionButton
                 }
                 overlays.confirm("用 ${settingsFile.name} 覆盖当前全部设置？", yes = "导入", danger = true) {
-                    scope.launch {
-                        runCatching { withContext(Dispatchers.IO) { app.settings.importJson(settingsFile.readText()) } }
-                            .onSuccess { app.settings.replace(it); notify("已导入设置") }
-                            .onFailure { notify("导入失败：${it.message}") }
+                    backup("导入") {
+                        app.settings.replace(app.settings.importJson(settingsFile.readText()))
+                        "已导入设置"
                     }
                 }
             }
         }
+        item { Hint("会话备份包含明文对话、思考过程、摘要和来源，请妥善保管。") }
         item {
-            ActionButton("导出全部会话") {
-                scope.launch {
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            val all = app.db.sessions().all().map { se ->
-                                SessionExport(
-                                    SessionEntityDto(se.title, se.starred, se.createdAt, se.summary),
-                                    app.db.messages().exportRows(se.id).map { MessageDto(it.role, it.content, it.reasoning, it.createdAt) },
-                                )
-                            }
-                            chatsFile.writeText(Http.json.encodeToString(ListSerializer(SessionExport.serializer()), all))
-                            all.size
+            ActionButton("导出全部会话", enabled = !busy) {
+                backup("导出") {
+                    val all = app.db.withTransaction {
+                        app.db.sessions().all().map { se ->
+                            val rows = app.db.messages().exportRows(se.id)
+                            val index = rows.indexOfLast { it.id <= se.summarizedUpTo }
+                            SessionExport(
+                                SessionEntityDto(se.title, se.starred, se.createdAt, se.summary, index),
+                                rows.map { MessageDto(it.role, it.content, it.reasoning, it.createdAt, it.status, it.sources) },
+                            )
                         }
-                    }.onSuccess { notify("已导出 $it 个会话") }.onFailure { notify("导出失败：${it.message}") }
+                    }
+                    chatsFile.writeBackup(Http.json.encodeToString(ListSerializer(SessionExport.serializer()), all))
+                    "已导出 ${all.size} 个会话"
                 }
             }
         }
         item {
-            ActionButton("导入会话") {
+            ActionButton("导入会话", enabled = !busy) {
                 if (!chatsFile.exists()) {
                     notify("没有找到 ${chatsFile.name}")
                     return@ActionButton
                 }
-                scope.launch {
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            val list = Http.json.decodeFromString(ListSerializer(SessionExport.serializer()), chatsFile.readText())
-                            list.forEach { e ->
-                                val sid = app.db.sessions().insert(
-                                    SessionEntity(title = e.session.title, titleLocked = true, starred = e.session.starred,
-                                        createdAt = e.session.createdAt, summary = e.session.summary),
-                                )
-                                app.db.messages().insertAll(e.messages.map {
-                                    MessageEntity(sessionId = sid, role = it.role, content = it.content, reasoning = it.reasoning, createdAt = it.createdAt)
-                                })
-                            }
-                            list.size
+                backup("导入") {
+                    val list = Http.json.decodeFromString(ListSerializer(SessionExport.serializer()), chatsFile.readText())
+                    app.db.withTransaction {
+                        list.forEach { e ->
+                            val sid = app.db.sessions().insert(
+                                SessionEntity(title = e.session.title, titleLocked = true, starred = e.session.starred,
+                                    createdAt = e.session.createdAt),
+                            )
+                            val ids = app.db.messages().insertAll(e.messages.map { it.restore(sid) })
+                            e.session.restoredBoundary(ids)?.let { app.db.sessions().setSummary(sid, e.session.summary, it) }
                         }
-                    }.onSuccess { notify("已导入 $it 个会话") }.onFailure { notify("导入失败：${it.message}") }
+                    }
+                    "已导入 ${list.size} 个会话"
                 }
             }
         }
