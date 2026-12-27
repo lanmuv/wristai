@@ -37,6 +37,9 @@ object EngineInstaller {
     class Release internal constructor(val versionCode: Long, val versionName: String, val notes: String, internal val file: ApkFile) {
         val size get() = file.size
         internal val urls get() = UpdateSource.ENGINE.apkUrls(versionName, file.apk)
+
+        /** 给手机扫码用的，只给 GitHub 的 */
+        val url get() = urls.first()
     }
 
     private const val DIR = "engine"
