@@ -32,7 +32,12 @@ object GeminiAdapter : ProtocolAdapter {
                 req.history.forEach { m ->
                     addJsonObject {
                         put("role", if (m.role == "assistant") "model" else "user")
-                        putJsonArray("parts") { addJsonObject { put("text", m.text) } }
+                        putJsonArray("parts") {
+                            m.images.forEach { i ->
+                                addJsonObject { putJsonObject("inlineData") { put("mimeType", i.mime); put("data", i.base64) } }
+                            }
+                            addJsonObject { put("text", m.text) }
+                        }
                     }
                 }
                 req.turn.forEach { item ->

@@ -1,7 +1,6 @@
 package com.wristai.ui.settings
 
 import android.Manifest
-import android.app.Activity
 import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -178,6 +177,7 @@ fun GeneralPage(overlays: Overlays) {
         item { ToggleCard("生成时保持亮屏", u.keepScreenOn) { b -> set { it.copy(keepScreenOn = b) } } }
         item { ToggleCard("息屏后继续生成", u.backgroundWork, "生成 / 朗读期间保持后台运行，结束即停（较耗电）") { b -> set { it.copy(backgroundWork = b) } } }
         item { ToggleCard("完成时震动", u.haptics) { b -> set { it.copy(haptics = b) } } }
+        item { ToggleCard("回答完成通知", u.notifyDone, "离开界面后答完、出错或等你选择时，发一条可以点开的通知") { b -> set { it.copy(notifyDone = b) } } }
         item {
             ItemCard("表冠灵敏度", listOf("慢", "中", "快")[u.crownSpeed.coerceIn(0, 2)]) {
                 overlays.pick("表冠灵敏度", listOf(0 to "慢", 1 to "中", 2 to "快"), u.crownSpeed) { v -> set { it.copy(crownSpeed = v) } }
@@ -327,39 +327,24 @@ fun BackupPage(overlays: Overlays) {
 fun AboutPage(overlays: Overlays) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var status by remember { mutableStateOf("") }
+    val s by app.settings.state.collectAsState()
     var busy by remember { mutableStateOf(false) }
     Page("关于") {
         item { Hint("腕上AI ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）\n为 OPPO Watch X2 圆屏设计") }
         item {
-            ActionButton(if (busy) status.ifBlank { "处理中…" } else "检查更新", enabled = !busy) {
+            ActionButton(if (busy) "检查中…" else "检查更新", enabled = !busy) {
                 busy = true
-                status = "检查中…"
                 scope.launch {
                     runCatching { Updater.check() }
                         .onSuccess { info ->
-                            if (!Updater.hasUpdate(info)) {
-                                notify("已是最新版本")
-                                busy = false
-                            } else {
-                                busy = false
-                                overlays.confirm("发现新版本 ${info.versionName}\n${info.notes}", yes = "下载并安装") {
-                                    busy = true
-                                    scope.launch {
-                                        runCatching { Updater.download(ctx, info) { pct -> status = "下载 $pct%" } }
-                                            .onSuccess { f ->
-                                                if (!Updater.install(ctx as Activity, f)) notify("请允许「安装未知应用」后再点一次")
-                                            }
-                                            .onFailure { notify("更新失败：${it.message}") }
-                                        busy = false
-                                    }
-                                }
-                            }
+                            if (Updater.hasUpdate(info)) overlays.push { close -> UpdatePage(info, close) } else notify("已是最新版本")
                         }
-                        .onFailure { notify("检查失败：${it.message}"); busy = false }
+                        .onFailure { notify("检查失败：${it.message}") }
+                    busy = false
                 }
             }
         }
+        item { ToggleCard("有新版时提示", s.ui.updateReminder, "打开应用时检查，每天最多一次") { b -> upd { it.copy(ui = it.ui.copy(updateReminder = b)) } } }
         item { Hint("也可在浏览器里下载：\n${Updater.downloadPage}") }
         item { SectionTitle("设备诊断") }
         item { Hint("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}\nABI：${Build.SUPPORTED_ABIS.joinToString()}") }

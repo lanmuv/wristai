@@ -73,6 +73,42 @@ data class MessageEntity(
     /** 刚发出问题时（还没搜索、没调用工具）的输入量，和其中命中缓存的部分：看以前的对话有没有命中 */
     @ColumnInfo(defaultValue = "0") val headTokens: Int = 0,
     @ColumnInfo(defaultValue = "0") val headCached: Int = 0,
+    /** 用户消息带的图片和文件（JSON，见 Attachment） */
+    @ColumnInfo(defaultValue = "") val attachments: String = "",
+    /** 附件大约相当于多少字，算上下文大小时用 */
+    @ColumnInfo(defaultValue = "0") val extraChars: Int = 0,
+)
+
+/** 一段思考的译文。[start] 是这段在 reasoning 里的起点，只给人看，不会发给模型 */
+@Entity(
+    tableName = "translations",
+    primaryKeys = ["messageId", "start"],
+    foreignKeys = [
+        ForeignKey(
+            entity = MessageEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["messageId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+)
+data class TranslationEntity(val messageId: Long, val start: Int, val text: String)
+
+/** 每天每个模型的用量。单独记账，删掉会话也不会少 */
+@Immutable
+@Entity(tableName = "usage", primaryKeys = ["day", "model"])
+data class UsageEntity(
+    /** 本地日期 yyyy-MM-dd */
+    val day: String,
+    val model: String,
+    /** 完整回答了几次 */
+    val answers: Int = 0,
+    /** 发了几次请求，包括标题、追问、翻译这些辅助调用 */
+    val requests: Int = 0,
+    val input: Long = 0,
+    /** input 里命中缓存的部分 */
+    val cached: Long = 0,
+    val output: Long = 0,
 )
 
 /**

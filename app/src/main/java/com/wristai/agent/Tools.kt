@@ -36,6 +36,8 @@ data class Step(
     val len: Int = 0,
     /** 工具返回内容（截断），后续对话时作为工具记录回传给模型，界面不显示 */
     val result: String = "",
+    /** 做好的网页的编号，界面据此显示「打开」按钮 */
+    val page: String = "",
 )
 
 data class ToolOutput(
@@ -44,6 +46,7 @@ data class ToolOutput(
     /** 展示在步骤卡片上的简短结果 */
     val summary: String = "",
     val sources: List<Source> = emptyList(),
+    val page: String = "",
 )
 
 class ToolContext(

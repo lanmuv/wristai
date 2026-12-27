@@ -36,7 +36,30 @@ internal fun checkFinish(reason: String, hasCalls: Boolean) {
     }
 }
 
+/** 每多写 200 个字报一次进度；短的参数一下就写完，不用报 */
+internal class ArgsProgress {
+    private var next = 200
+
+    fun of(name: String, chars: Int): LlmEvent.ToolProgress? {
+        if (name.isEmpty() || chars < next) return null
+        next = chars + 200
+        return LlmEvent.ToolProgress(name, chars)
+    }
+}
+
 object Caps {
+    private val glmVision = Regex("glm-[\\d.]+v")
+
+    /** 能不能看图片。只排除确定看不了的，其余交给接口自己判断 */
+    fun canSee(v: Vendor, model: String): Boolean {
+        val m = model.lowercase()
+        return when {
+            v == Vendor.DEEPSEEK || m.startsWith("deepseek") -> "flash" in m
+            v == Vendor.GLM -> glmVision.containsMatchIn(m)
+            else -> "kimi-k2-" !in m
+        }
+    }
+
     fun supportsFunctions(protocol: Protocol, model: String, nativeSearch: Boolean): Boolean =
         protocol != Protocol.GEMINI || !nativeSearch || model.contains("gemini-3")
 

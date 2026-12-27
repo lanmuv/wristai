@@ -4,21 +4,28 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.room.withTransaction
+import com.wristai.agent.tools.MakePageTool
+import com.wristai.data.Attachment
+import com.wristai.data.Attachments
 import com.wristai.WristApp
 import com.wristai.data.db.MemoryExtraction
 import com.wristai.data.db.MessageEntity
 import com.wristai.data.db.MsgStatus
 import com.wristai.data.db.ReplayEntity
 import com.wristai.data.db.SessionEntity
+import com.wristai.data.db.TranslationEntity
+import com.wristai.data.db.UsageEntity
 import com.wristai.data.settings.AppSettings
 import com.wristai.data.settings.Effort
 import com.wristai.data.settings.Protocol
 import com.wristai.data.settings.ProviderConfig
 import com.wristai.data.settings.Vendor
+import com.wristai.data.settings.visionTarget
 import com.wristai.llm.AnthropicAdapter
 import com.wristai.llm.Caps
 import com.wristai.llm.HistMsg
 import com.wristai.llm.Http
+import com.wristai.llm.ImagePart
 import com.wristai.llm.LlmClient
 import com.wristai.llm.LlmEvent
 import com.wristai.llm.LlmException
@@ -45,13 +52,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import java.io.File
+import java.io.InputStream
+import java.time.LocalDate
 
 /** 正在生成中的回答（只在内存里，完成后落库） */
 @Immutable
@@ -109,6 +121,22 @@ class ChatEngine(private val app: WristApp) {
     private val _finished = MutableSharedFlow<MessageEntity>(extraBufferCapacity = 2)
     val finished = _finished.asSharedFlow()
 
+    /** 一次回答结束了：答完、出错、被截断都算，用户自己点停止的不算（用于通知） */
+    private val _ended = MutableSharedFlow<MessageEntity>(extraBufferCapacity = 2)
+    val ended = _ended.asSharedFlow()
+
+    /** 选好了还没发送的图片和文件 */
+    private val _pending = MutableStateFlow<List<Attachment>>(emptyList())
+    val pending: StateFlow<List<Attachment>> = _pending.asStateFlow()
+
+    /** 正在处理几个附件 */
+    private val _importing = MutableStateFlow(0)
+    val importing: StateFlow<Int> = _importing.asStateFlow()
+
+    /** 正在翻译的思考段（[translationKey]）和已经译好的部分 */
+    private val _translating = MutableStateFlow<Map<String, String>>(emptyMap())
+    val translating: StateFlow<Map<String, String>> = _translating.asStateFlow()
+
     private val tasks = TurnTasks(
         scope,
         onBusy = { _busy.value = it },
@@ -127,6 +155,9 @@ class ChatEngine(private val app: WristApp) {
             db.messages().markInterrupted()
             db.replays().deleteBefore(System.currentTimeMillis() - REPLAY_KEEP_MS)
             // 每次打开默认是新对话；历史会话在右滑的会话列表里
+            withContext(Dispatchers.IO) {
+                Attachments.sweep(app, db.messages().allAttachments().flatMap { Attachments.decode(it) }.mapTo(HashSet()) { it.file })
+            }
         }
     }
 
@@ -138,13 +169,11 @@ class ChatEngine(private val app: WristApp) {
 
     fun openSession(id: Long) {
         _sessionId.value = id
-        settings.update { it.copy(lastSessionId = id) }
     }
 
     fun newSession() {
         if (_busy.value) stop()
         _sessionId.value = 0
-        settings.update { it.copy(lastSessionId = 0) }
     }
 
     fun rename(id: Long, title: String) = scope.launch {
@@ -173,20 +202,79 @@ class ChatEngine(private val app: WristApp) {
 
     // ---------------------------------------------------------------- 对话
 
+    fun attach(load: suspend () -> List<Attachment>) {
+        scope.launch {
+            _importing.update { it + 1 }
+            try {
+                addPending(load())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                notify(e.message ?: "文件读不了")
+            } finally {
+                _importing.update { it - 1 }
+            }
+        }
+    }
+
+    /** 手机传来的：在它自己的线程里处理完再放进来 */
+    fun attachFromPhone(name: String, body: InputStream) {
+        if (_pending.value.size >= Attachments.MAX_COUNT) throw LlmException("一次最多 ${Attachments.MAX_COUNT} 个")
+        val items = runBlocking { Attachments.import(app, name, body) }
+        scope.launch { addPending(items) }
+    }
+
+    private suspend fun addPending(items: List<Attachment>) {
+        val room = Attachments.MAX_COUNT - _pending.value.size
+        _pending.value += items.take(room)
+        val extra = items.drop(room)
+        if (extra.isEmpty()) return
+        notify("一次最多 ${Attachments.MAX_COUNT} 个，多的没有加上")
+        withContext(Dispatchers.IO) { Attachments.delete(app, extra) }
+    }
+
+    fun removePending(item: Attachment) {
+        _pending.value -= item
+        scope.launch(Dispatchers.IO) { Attachments.delete(app, listOf(item)) }
+    }
+
+    /** 从别的应用选中文字、分享过来的：另开一个对话 */
+    fun askInNewSession(text: String) {
+        if (_busy.value) return notify("正在回答，先点停止再发送")
+        _sessionId.value = 0
+        send(text)
+    }
+
     fun send(text: String) {
-        val t = text.trim()
-        if (t.isEmpty()) return
+        val files = _pending.value
+        val t = text.trim().ifEmpty {
+            when {
+                files.isEmpty() -> return
+                files.all { it.image } -> if (files.size == 1) "看看这张图片" else "看看这些图片"
+                else -> "看看这个文件，说说要点"
+            }
+        }
         if (_busy.value) {
             notify("正在回答，先点停止再发送")
             return
         }
+        if (_importing.value > 0) {
+            notify("文件还在处理，稍等一下再发送")
+            return
+        }
+        _pending.value = emptyList()
         val original = _sessionId.value
         start {
             val sid = db.withTransaction {
                 val id = if (original == 0L || db.sessions().get(original) == null) {
                     db.sessions().insert(SessionEntity(title = t.take(16)))
                 } else original
-                db.messages().insert(MessageEntity(sessionId = id, role = "user", content = t))
+                db.messages().insert(
+                    MessageEntity(
+                        sessionId = id, role = "user", content = t,
+                        attachments = Attachments.encode(files), extraChars = Attachments.weight(files),
+                    ),
+                )
                 db.sessions().setSuggestions(id, "")
                 db.sessions().touch(id)
                 id
@@ -218,7 +306,12 @@ class ChatEngine(private val app: WristApp) {
                 db.sessions().invalidateSummary(m.sessionId, id)
                 db.messages().deleteFrom(m.sessionId, if (keepMessage) id + 1 else id)
                 if (replacement != null) {
-                    db.messages().insert(MessageEntity(sessionId = m.sessionId, role = "user", content = replacement))
+                    db.messages().insert(
+                        MessageEntity(
+                            sessionId = m.sessionId, role = "user", content = replacement,
+                            attachments = m.attachments, extraChars = m.extraChars,
+                        ),
+                    )
                 }
                 db.sessions().setSuggestions(m.sessionId, "")
                 m.sessionId
@@ -320,6 +413,7 @@ class ChatEngine(private val app: WristApp) {
         var held = false
         var finalMsg: MessageEntity? = null
         var replay: ReplayEntity? = null
+        var sawImages = false
         try {
             currentCoroutineContext().ensureActive()
             tasks.publish(myGen) { _live.value = LiveState(sid, asstId, phase = "连接中…") }
@@ -335,7 +429,8 @@ class ChatEngine(private val app: WristApp) {
                 }
             }
             val session = db.sessions().get(sid) ?: throw LlmException("会话已被删除")
-            val history = buildHistory(sid, session, s, provider)
+            val history = buildHistory(sid, session, s, provider, acc)
+            sawImages = history.any { it.images.isNotEmpty() }
             val search = SearchSession(s, provider, history)
             val turn = mutableListOf<TurnItem>()
             val rounds = ToolRounds(s.agent.maxToolRounds)
@@ -415,7 +510,10 @@ class ChatEngine(private val app: WristApp) {
                 finalMsg = acc.toEntity(MsgStatus.STOPPED, error = e.message.orEmpty())
             } else {
                 Log.e(TAG, "生成失败", e)
-                finalMsg = acc.toEntity(MsgStatus.ERROR, error = e.message ?: e.javaClass.simpleName)
+                val hint = if (sawImages && e is LlmException && e.httpCode in 400..499 && e.httpCode !in setOf(401, 402, 403, 429)) {
+                    "\n这个对话里有图片。如果当前模型看不了图，可以在 设置 → Agent 功能 → 看图模型 里选一个"
+                } else ""
+                finalMsg = acc.toEntity(MsgStatus.ERROR, error = (e.message ?: e.javaClass.simpleName) + hint)
             }
         } finally {
             try {
@@ -436,16 +534,55 @@ class ChatEngine(private val app: WristApp) {
             }
         }
         val done = finalMsg ?: return
-        if (done.status == MsgStatus.DONE) withContext(Dispatchers.Main.immediate) {
+        // 用户自己停止的没有 error，这个协程也已经取消了
+        if (done.status != MsgStatus.DONE && done.error.isEmpty()) return
+        withContext(Dispatchers.Main.immediate) {
             tasks.publish(myGen) {
+                _ended.tryEmit(done)
+                if (done.status != MsgStatus.DONE) return@publish
+                recordUsage(s.model, answers = 1, requests = 0)
                 _finished.tryEmit(done)
                 launchPostTasks(sid, done, s, memoryRevision)
+                if (s.agent.translateThinking) translateAll(done)
+            }
+        }
+    }
+
+    /** 看不了图的模型：先让能看图的写成文字。写一次就存着，以后每轮发出去的都一样 */
+    private suspend fun describeImages(messages: List<MessageEntity>, target: Pair<ProviderConfig, String>, acc: Accumulator): List<MessageEntity> =
+        messages.map { m ->
+            val items = Attachments.decode(m.attachments)
+            if (items.none { it.image && it.note.isEmpty() }) return@map m
+            acc.phase = "正在看图片…"
+            acc.publish(force = true)
+            val described = items.map { a ->
+                if (!a.image || a.note.isNotEmpty()) return@map a
+                val part = imagePart(a) ?: return@map a
+                a.copy(note = aux(target.first, target.second, Prompts.DESCRIBE, "用户的问题：${m.content.take(500)}", 3000, allowTruncated = true, images = listOf(part)))
+            }
+            val json = Attachments.encode(described)
+            db.messages().setAttachments(m.id, json)
+            m.copy(attachments = json)
+        }
+
+    private fun imagePart(a: Attachment): ImagePart? =
+        File(Attachments.dir(app), a.file).takeIf { it.isFile }?.let { f -> ImagePart("image/jpeg") { f.readBytes() } }
+
+    /** 附件在消息里的样子。同一条消息每轮都一样，缓存才能命中 */
+    private fun attachmentText(items: List<Attachment>, native: Boolean): String = items.joinToString("") { a ->
+        val name = a.name
+        when {
+            a.image && native -> ""
+            a.image -> "<image name=\"$name\">\n${a.note.ifEmpty { "（图片已经不在了）" }.replace("</image>", "")}\n</image>\n\n"
+            else -> {
+                val text = File(Attachments.dir(app), a.file).takeIf { it.isFile }?.readText() ?: "（文件已经不在了）"
+                "<file name=\"$name\">\n${text.replace("</file>", "")}\n</file>\n\n"
             }
         }
     }
 
     private suspend fun buildHistory(
-        sid: Long, session: SessionEntity, s: AppSettings, provider: ProviderConfig,
+        sid: Long, session: SessionEntity, s: AppSettings, provider: ProviderConfig, acc: Accumulator,
     ): List<HistMsg> {
         val reasoning = when (provider.protocol) {
             Protocol.OPENAI_CHAT -> provider.vendor == Vendor.DEEPSEEK || provider.vendor == Vendor.KIMI
@@ -497,11 +634,27 @@ class ChatEngine(private val app: WristApp) {
             batch.filter { it.id !in replayed }.forEach { total -= extra(it.id); history.remove(it.id) }
         }
         // 发送时间和长期记忆跟着各自的用户消息走，内容和位置都固定
-        val users = msgs.filter { it.role == "user" }
+        val asked = msgs.filter { it.role == "user" }
+        val hasImages = asked.any { m -> m.attachments.isNotEmpty() && Attachments.decode(m.attachments).any { it.image } }
+        val viewer = if (hasImages) s.visionTarget() else null
+        val users = if (viewer == null) asked else describeImages(asked, viewer, acc)
+        val filesOf = users.associate { it.id to Attachments.decode(it.attachments) }
+        // 图片每次都要整张重新上传，太多了就从最早的开始成批省掉
+        val images = filesOf.values.flatten().filter { it.image }
+        val kept = images.drop(historyDrop(images.size, MAX_IMAGES)).mapTo(HashSet()) { it.file }
         val notes = Prompts.memoryNotes(users.map { it.createdAt }, if (s.agent.memory) db.memories().all() else emptyList())
         val noteOf = users.indices.associate { users[it].id to notes[it] }
         return msgs.map { m ->
-            history[m.id] ?: HistMsg(m.role, if (m.role == "user") noteOf[m.id].orEmpty() + m.content + Prompts.sentAt(m.createdAt) else m.content, m.reasoning)
+            if (m.role != "user") return@map history[m.id] ?: HistMsg(m.role, m.content, m.reasoning)
+            val files = filesOf[m.id].orEmpty()
+            val parts = if (viewer != null) emptyList() else files.filter { it.image && it.file in kept }.mapNotNull(::imagePart)
+            val lost = if (viewer != null) 0 else files.count { it.image } - parts.size
+            HistMsg(
+                "user",
+                noteOf[m.id].orEmpty() + attachmentText(files, native = viewer == null) + (if (lost > 0) "（这里原来有 $lost 张图片，已经省略）\n" else "") +
+                    m.content + Prompts.sentAt(m.createdAt),
+                images = parts,
+            )
         }
     }
 
@@ -536,6 +689,7 @@ class ChatEngine(private val app: WristApp) {
         acc.publish(force = true)
         val record = {
             acc.addUsage(usage.copy(input = usageIn, output = usageOut, cached = usageCached))
+            recordUsage(req.model, usageIn, usageCached, usageOut)
             acc.publish(force = true)
         }
         try {
@@ -548,6 +702,7 @@ class ChatEngine(private val app: WristApp) {
                     is LlmEvent.Sources -> acc.addSources(ev.sources)
                     is LlmEvent.ServerStep -> acc.onServerStep(ev.id, ev.kind, ev.title)
                     is LlmEvent.ServerStepDone -> acc.onServerStepDone(ev.id, ev.detail, ev.isError, ev.text, ev.result)
+                    is LlmEvent.ToolProgress -> acc.onToolProgress(ev.name, ev.chars)
                     is LlmEvent.ToolCall -> calls += ev
                     is LlmEvent.Usage -> {
                         usageIn = maxOf(usageIn, ev.input)
@@ -610,6 +765,7 @@ class ChatEngine(private val app: WristApp) {
                 text = argsPreview(call.args) + out.content.take(600) + if (out.content.length > 600) "…" else "",
                 ms = SystemClock.elapsedRealtime() - started,
                 result = argsPreview(call.args) + out.content.take(TOOL_RESULT_KEEP),
+                page = out.page,
             ),
         )
         if (out.sources.isNotEmpty() && kind == "search") acc.addSources(out.sources)
@@ -635,6 +791,51 @@ class ChatEngine(private val app: WristApp) {
             d.await()
         } finally {
             tasks.publish(id) { if (_ask.value === request) _ask.value = null }
+        }
+    }
+
+    // ---------------------------------------------------------------- 翻译和用量
+
+    fun translationKey(messageId: Long, start: Int) = "$messageId:$start"
+
+    fun translate(messageId: Long, start: Int, text: String) {
+        val key = translationKey(messageId, start)
+        if (key in _translating.value) return
+        val (p, model) = settings.current.auxTarget() ?: return notify("还没有可用的模型")
+        _translating.update { it + (key to "") }
+        scope.launch(Dispatchers.Default) {
+            try {
+                val out = StringBuilder()
+                for (part in translationParts(text)) {
+                    if (out.isNotEmpty()) out.append("\n\n")
+                    out.append(aux(p, model, Prompts.TRANSLATE, part, 4096, allowTruncated = true))
+                    _translating.update { it + (key to out.toString()) }
+                }
+                db.translations().put(TranslationEntity(messageId, start, out.toString()))
+                // 等界面从库里读到译文再撤掉进度，不然会闪一下
+                delay(300)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "翻译失败", e)
+                if (db.messages().exists(messageId)) notify("翻译失败：${e.message}")
+            } finally {
+                _translating.update { it - key }
+            }
+        }
+    }
+
+    private fun translateAll(m: MessageEntity) {
+        val steps = StoredTools.decode(m.steps, "").steps
+        Process.items(steps, m.reasoning, m.reasoningMs, streaming = false, thinkingNow = false, showReasoning = true)
+            .filter { it.kind == "think" && mostlyForeign(it.text) }
+            .forEach { translate(m.id, it.start, it.text) }
+    }
+
+    private fun recordUsage(model: String, input: Int = 0, cached: Int = 0, output: Int = 0, answers: Int = 0, requests: Int = 1) {
+        val row = UsageEntity(LocalDate.now().toString(), model, answers, requests, input.toLong(), cached.toLong(), output.toLong())
+        scope.launch(Dispatchers.IO) {
+            runCatching { db.usage().add(row) }.onFailure { Log.w(TAG, "用量没有记上", it) }
         }
     }
 
@@ -719,18 +920,20 @@ class ChatEngine(private val app: WristApp) {
     /** 辅助调用：关闭思考、不带工具、不联网 */
     private suspend fun aux(
         p: ProviderConfig, model: String, instruction: String, content: String, maxTokens: Int, allowTruncated: Boolean = false,
+        images: List<ImagePart> = emptyList(),
     ): String {
+        val record = { u: LlmEvent.Usage -> recordUsage(model, u.input, u.cached, u.output) }
         fun request(effort: Effort, tokens: Int) = LlmRequest(
-            provider = p, model = model, system = instruction, history = listOf(HistMsg("user", content)),
+            provider = p, model = model, system = instruction, history = listOf(HistMsg("user", content, images = images)),
             effort = effort, maxTokens = tokens,
         )
         val effort = Caps.auxEffort(p.vendor)
         return try {
-            LlmClient.complete(request(effort, maxTokens + Caps.auxHeadroom(p.vendor)), allowTruncated)
+            LlmClient.complete(request(effort, maxTokens + Caps.auxHeadroom(p.vendor)), allowTruncated, record)
         } catch (e: LlmException) {
             // 有的模型不认思考参数（或不允许关闭思考）：去掉参数再试一次
             if (e.httpCode != 400 || effort == Effort.DEFAULT) throw e
-            LlmClient.complete(request(Effort.DEFAULT, maxTokens + Caps.AUX_THINKING), allowTruncated)
+            LlmClient.complete(request(Effort.DEFAULT, maxTokens + Caps.AUX_THINKING), allowTruncated, record)
         }
     }
 
@@ -774,6 +977,10 @@ class ChatEngine(private val app: WristApp) {
             old.forEach {
                 append(if (it.role == "user") "用户：" else "助手：")
                 if (it.role == "assistant") append(excerpts[it.id].orEmpty())
+                Attachments.decode(it.attachments).forEach { a ->
+                    val text = if (a.image) a.note else File(Attachments.dir(app), a.file).takeIf { f -> f.isFile }?.readText().orEmpty()
+                    append("[附了").append(if (a.image) "图片 " else "文件 ").append(a.name).append("] ").append(text.take(4000)).append('\n')
+                }
                 append(it.content.take(20_000)).append("\n\n")
             }
         }
@@ -961,6 +1168,12 @@ class ChatEngine(private val app: WristApp) {
             publish(force = true)
         }
 
+        fun onToolProgress(name: String, chars: Int) {
+            endThinking()
+            phase = if (name == MakePageTool.name) "正在写网页… $chars 字" else "正在准备工具… $chars 字"
+            publish()
+        }
+
         fun addStep(step: Step): Int {
             endThinking()
             steps += step
@@ -1061,6 +1274,9 @@ class ChatEngine(private val app: WristApp) {
 
         /** 原始消息保留多久：DeepSeek 的缓存闲置几小时到几天就清了 */
         private const val REPLAY_KEEP_MS = 7 * 24 * 3600_000L
+
+        /** 一次请求最多带几张历史图片 */
+        private const val MAX_IMAGES = 16
 
         /** 工具结果在库里保留的长度（给后续对话回传用；读网页本身最多 3 万字，基本是全文） */
         const val TOOL_RESULT_KEEP = 40_000

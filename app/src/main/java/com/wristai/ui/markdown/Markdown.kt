@@ -95,7 +95,7 @@ object MdParser {
     private val wrapper = Regex("</?(?:p|div|center|figure|figcaption|picture|span|section|article)(?:\\s[^>]*)?>|<source\\b[^>]*>", RegexOption.IGNORE_CASE)
     private val centerHint = Regex("^\\s*<(?:center\\b|(?:p|div|figure)\\b[^>]*(?:align\\s*=\\s*[\"']?center|text-align\\s*:\\s*center))", RegexOption.IGNORE_CASE)
 
-    private val cache = LruCache<String, List<MdBlock>>(64)
+    private val cache = LruCache<String, List<MdBlock>>(120)
 
     /** 已完成的消息解析结果缓存起来：滑动列表时消息反复进出屏幕，不必每次重新解析 */
     fun parseCached(src: String): List<MdBlock> = cache.get(src) ?: parse(src).also { cache.put(src, it) }
@@ -312,7 +312,7 @@ object MdInline {
         "mark" to SpanStyle(background = Color(0x55FFD54F)),
     )
 
-    private val cache = LruCache<String, AnnotatedString>(400)
+    private val cache = LruCache<String, AnnotatedString>(1500)
 
     fun renderCached(text: String, accent: Color, codeBg: Color): AnnotatedString {
         val key = "${accent.toArgb()}|$text"
@@ -572,6 +572,10 @@ fun Markdown(text: String, modifier: Modifier = Modifier, fontSize: Int = 14, co
         blocks.forEach { b -> MdBlockView(b, fontSize, color, cache) }
     }
 }
+
+/** 单独显示一段：聊天列表把一条回答拆成很多行，每行一段 */
+@Composable
+fun MarkdownBlock(block: MdBlock, cache: Boolean) = MdBlockView(block, 14, Color.White, cache)
 
 @Composable
 private fun inline(text: String, cache: Boolean): AnnotatedString {

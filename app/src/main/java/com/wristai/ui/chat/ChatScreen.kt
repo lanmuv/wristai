@@ -3,6 +3,7 @@ package com.wristai.ui.chat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -29,6 +30,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -55,7 +58,9 @@ import com.wristai.llm.Caps
 import com.wristai.llm.Http
 import com.wristai.search.SearchClient
 import com.wristai.ui.Actions
+import com.wristai.ui.LocalFilePicker
 import com.wristai.ui.LocalPermissions
+import com.wristai.ui.settings.openMadePage
 import com.wristai.ui.common.LocalOverlays
 import com.wristai.ui.common.LocalSettings
 import com.wristai.ui.common.MenuItem
@@ -72,7 +77,10 @@ import com.wristai.ui.theme.LocalAccentBrush
 import com.wristai.ui.theme.LocalPalette
 import com.wristai.ui.theme.WColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.flowOf
@@ -89,7 +97,7 @@ internal fun restartWarningCount(messages: List<MessageEntity>, message: Message
 }
 
 @Composable
-fun ChatScreen(active: Boolean) {
+fun ChatScreen(active: () -> Boolean) {
     val app = WristApp.instance
     val engine = app.engine
     val s = LocalSettings.current
@@ -99,19 +107,26 @@ fun ChatScreen(active: Boolean) {
     val p = LocalPalette.current
 
     val sid by engine.sessionId.collectAsState()
-    val messages by key(sid) {
+    val showReasoning = rememberUpdatedState(s.ui.showReasoning)
+    // 每次流式更新只在列表内部读取，整个页面不跟着重组
+    val page = key(sid) {
         remember(sid) {
-            if (sid == 0L) flowOf(emptyList()) else app.db.messages().observe(sid).distinctUntilChanged().catch { engine.notify("读取会话失败") }
-        }.collectAsState(emptyList())
+            if (sid == 0L) flowOf(ChatPage(emptyList(), emptyList()))
+            else ChatRows { app.db.messages().flags(it) }
+                .flow(
+                    app.db.messages().observe(sid).distinctUntilChanged(),
+                    engine.live.map { l -> l?.takeIf { it.sessionId == sid } }.distinctUntilChanged(),
+                    snapshotFlow { showReasoning.value },
+                )
+                .catch { engine.notify("读取会话失败") }
+        }.collectAsState(null)
     }
     val session by key(sid) {
         remember(sid) {
             if (sid == 0L) flowOf(null) else app.db.sessions().observe(sid).distinctUntilChanged().catch { engine.notify("读取会话失败") }
         }.collectAsState(null)
     }
-    // 流式内容每 0.1 秒变一次：整页只关心「哪条在生成」，具体内容只在那一条里读取，其余消息不跟着重组
     val liveState = engine.live.collectAsState()
-    val liveId by remember { derivedStateOf { liveState.value?.messageId } }
     val otherSession by remember(sid) { derivedStateOf { liveState.value?.sessionId?.takeIf { it != sid } } }
     val ask by engine.ask.collectAsState()
     val busy by engine.busy.collectAsState()
@@ -126,11 +141,14 @@ fun ChatScreen(active: Boolean) {
     val scope = rememberCoroutineScope()
     val atBottom by remember(listState) { derivedStateOf { !listState.canScrollBackward } }
 
-    // 后台预热最近消息的 Markdown：滑动时直接命中缓存，不在 UI 线程现解析
+    // 后台把最近的行内样式也渲染好：滑动时直接命中缓存，不在 UI 线程现算
     val accent = p.accent
-    LaunchedEffect(messages, accent) {
-        val recent = messages.takeLast(40).filter { it.role == "assistant" && it.content.isNotBlank() }.map { it.content }
-        if (recent.isNotEmpty()) withContext(Dispatchers.Default) { warmMarkdown(recent, accent) }
+    fun recent(count: Int) = page.value?.messages.orEmpty().takeLast(count).filter { it.role == "assistant" && it.content.isNotBlank() }.map { it.content }
+    LaunchedEffect(sid, accent) {
+        snapshotFlow { page.value?.messages }.collectLatest {
+            val texts = recent(60)
+            withContext(Dispatchers.Default) { texts.asReversed().forEach { ensureActive(); warmMarkdown(listOf(it), accent) } }
+        }
     }
     // 长时间在后台后回到前台：系统可能已把内存换出、丢掉了编译好的代码，先在后台把解析流程跑一遍
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -140,8 +158,8 @@ fun ChatScreen(active: Boolean) {
             when (e) {
                 Lifecycle.Event.ON_STOP -> stoppedAt = SystemClock.elapsedRealtime()
                 Lifecycle.Event.ON_START -> if (stoppedAt != 0L && SystemClock.elapsedRealtime() - stoppedAt > 5 * 60_000) {
-                    val recent = messages.takeLast(12).filter { it.role == "assistant" }.map { it.content }
-                    scope.launch(Dispatchers.Default) { warmMarkdown(recent, accent, fresh = true) }
+                    val texts = recent(12)
+                    scope.launch(Dispatchers.Default) { warmMarkdown(texts, accent, fresh = true) }
                 }
                 else -> Unit
             }
@@ -151,8 +169,8 @@ fun ChatScreen(active: Boolean) {
     }
 
     // 发送或追问时，即使刚往上翻过也跟随新消息。
-    LaunchedEffect(messages.size, sid) {
-        if (atBottom || busy) listState.animateScrollToItem(0)
+    LaunchedEffect(listState) {
+        snapshotFlow { page.value?.messages?.size }.collect { if (it != null && (!listState.canScrollBackward || engine.busy.value)) listState.animateScrollToItem(0) }
     }
 
     fun copy(text: String) {
@@ -162,12 +180,12 @@ fun ChatScreen(active: Boolean) {
     }
 
     fun restart(m: MessageEntity, action: () -> Unit) {
-        val count = restartWarningCount(messages, m)
+        val count = restartWarningCount(page.value?.messages.orEmpty(), m)
         if (count == 0) action()
         else overlays.confirm("会删掉后面的 $count 条消息，继续？", yes = "继续", danger = true, onYes = action)
     }
 
-    fun userMenu(m: MessageEntity) = overlays.menu(
+    fun showUserMenu(m: MessageEntity) = overlays.menu(
         null,
         listOf(
             MenuItem("重试") { restart(m) { engine.retryFrom(m.id) } },
@@ -180,7 +198,7 @@ fun ChatScreen(active: Boolean) {
         ),
     )
 
-    fun assistantMenu(m: MessageEntity) = overlays.menu(
+    fun showAnswerMenu(m: MessageEntity) = overlays.menu(
         null,
         listOf(
             MenuItem("重新生成") { restart(m) { engine.regenerate(m.id) } },
@@ -191,17 +209,30 @@ fun ChatScreen(active: Boolean) {
         ),
     )
 
+    val activity = ctx as ComponentActivity
+    val files = LocalFilePicker.current
+    val actions = remember(sid) {
+        object : ChatActions {
+            private fun find(id: Long) = page.value?.messages?.firstOrNull { it.id == id }
+            override fun userMenu(m: MessageEntity) = showUserMenu(m)
+            override fun assistantMenu(id: Long) { find(id)?.let { showAnswerMenu(it) } }
+            override fun retry(id: Long) { find(id)?.let { m -> restart(m) { engine.regenerate(id) } } }
+            override fun speak(m: MessageEntity) = app.voice.toggleSpeak(m.id, m.content)
+            override fun openPage(id: String) = openMadePage(activity, overlays, id)
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
             reverseLayout = true,
             modifier = Modifier
                 .fillMaxSize()
-                .crownScroll(listState, active && overlays.isEmpty, reverse = true),
+                .crownScroll(listState, reverse = true) { active() && overlays.isEmpty },
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 34.dp, bottom = 22.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            item(key = "input") {
+            item(key = "input", contentType = "input") {
                 otherSession?.let { other ->
                     Text(
                         "另一个会话正在回答，点此返回",
@@ -209,11 +240,12 @@ fun ChatScreen(active: Boolean) {
                         modifier = Modifier.fillMaxWidth().clickable { engine.openSession(other) }.padding(vertical = 6.dp),
                     )
                 }
+                if (!busy) PendingAttachments(engine)
                 InputBar(
                     busy = busy,
                     onMic = { Actions.voiceAsk(overlays, perms) },
                     onKeyboard = { Actions.typeAsk(overlays) },
-                    onPhrases = { Actions.phrases(overlays, s) },
+                    onAdd = { addMenu(overlays, perms, files) { Actions.phrases(overlays, s) } },
                     onStop = { engine.stop() },
                 )
             }
@@ -240,21 +272,10 @@ fun ChatScreen(active: Boolean) {
                     }
                 }
             }
-            items(messages.asReversed(), key = { it.id }, contentType = { it.role }) { m ->
-                if (m.role == "user") {
-                    UserMessage(m) { userMenu(m) }
-                } else {
-                    AssistantMessage(
-                        msg = m,
-                        live = if (m.id == liveId) liveState.value?.takeIf { it.messageId == m.id } else null,
-                        speaking = speaking == m.id,
-                        onSpeak = { app.voice.toggleSpeak(m.id, m.content) },
-                        onRetry = { restart(m) { engine.regenerate(m.id) } },
-                        onLongClick = { assistantMenu(m) },
-                    )
-                }
+            items(page.value?.rows.orEmpty(), key = { it.key }, contentType = { (it as? ChatRow.Block)?.block?.javaClass ?: it.javaClass }) { row ->
+                ChatRowView(row, speaking = row is ChatRow.Footer && speaking == row.id, actions)
             }
-            if (messages.isEmpty()) {
+            if (page.value?.messages?.isEmpty() == true) {
                 item(key = "welcome") { Welcome(s.quickPhrases.take(2)) { engine.send(it) } }
             }
             item(key = "header") {
@@ -304,8 +325,8 @@ private fun Header(title: String, model: String, effort: String, search: Boolean
 
 @Composable
 private fun Welcome(phrases: List<String>, onPick: (String) -> Unit) {
-    // 列表从底部排起，欢迎区太高时标题会被顶到时间下面：图标缩成标题前的小图标，只放 2 条快捷短语（⚡ 里有全部）
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    // 列表从底部排起，欢迎区太高时标题会被顶到时间下面：图标缩成标题前的小图标，只放 2 条快捷短语（+ 里有全部）
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 Modifier
@@ -323,9 +344,9 @@ private fun Welcome(phrases: List<String>, onPick: (String) -> Unit) {
 }
 
 @Composable
-private fun InputBar(busy: Boolean, onMic: () -> Unit, onKeyboard: () -> Unit, onPhrases: () -> Unit, onStop: () -> Unit) {
+private fun InputBar(busy: Boolean, onMic: () -> Unit, onKeyboard: () -> Unit, onAdd: () -> Unit, onStop: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().padding(top = 6.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -343,7 +364,7 @@ private fun InputBar(busy: Boolean, onMic: () -> Unit, onKeyboard: () -> Unit, o
                 contentAlignment = Alignment.Center,
             ) { Icon(WIcons.Mic, "语音", Modifier.size(26.dp), tint = Color.White) }
             Spacer(Modifier.width(10.dp))
-            RoundButton(WIcons.Bolt, "快捷短语", size = 38.dp, onClick = onPhrases)
+            RoundButton(WIcons.Plus, "图片、文件和快捷短语", size = 38.dp, onClick = onAdd)
         }
     }
 }

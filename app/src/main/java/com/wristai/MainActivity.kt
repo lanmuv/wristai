@@ -1,6 +1,9 @@
 package com.wristai
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -14,11 +17,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.wristai.data.Attachments
 import com.wristai.data.db.MsgStatus
 import com.wristai.ui.AppRoot
+import com.wristai.ui.Incoming
 import com.wristai.ui.Permissions
+import com.wristai.ui.SharedText
 import com.wristai.ui.common.CrownBus
 import com.wristai.voice.MicState
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
@@ -40,10 +47,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val shared = MutableStateFlow<SharedText?>(null)
+
+    private val fileLauncher = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { attach(it) }
+
+    private fun attach(uris: List<Uri>) {
+        val app = WristApp.instance
+        uris.take(Attachments.MAX_COUNT).forEach { uri -> app.engine.attach { Attachments.import(app, uri) } }
+    }
+
+    private fun pickFiles() {
+        try {
+            fileLauncher.launch("*/*")
+        } catch (_: ActivityNotFoundException) {
+            WristApp.instance.engine.notify("手表上没有文件管理器，可以从手机传")
+        }
+    }
+
+    /** 点通知回到那个会话；别的应用分享来的文字和文件 */
+    private fun handle(intent: Intent) {
+        // 从最近任务里重新打开时，系统会把上次的 intent 再给一遍
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val session = intent.getLongExtra(SESSION, 0)
+        if (session != 0L) WristApp.instance.engine.openSession(session)
+        val uris = Incoming.uris(intent)
+        if (uris.isNotEmpty()) attach(uris) else Incoming.text(intent)?.let { shared.value = it }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handle(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = WristApp.instance
-        setContent { AppRoot(permissions) }
+        if (savedInstanceState == null) handle(intent)
+        setContent { AppRoot(permissions, ::pickFiles, shared) }
 
         // 生成中保持亮屏（防止息屏后网络被系统挂起导致回答中断）
         lifecycleScope.launch {
@@ -63,7 +104,8 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             app.engine.finished.collect { msg ->
                 val s = app.settings.current
-                if (s.ui.haptics) {
+                // 不在前台时由通知来震动
+                if (s.ui.haptics && (app.inForeground || !s.ui.notifyDone)) {
                     runCatching {
                         getSystemService(Vibrator::class.java)?.vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
                     }
@@ -84,4 +126,9 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
         CrownBus.onKey(event, resources.displayMetrics.density) || super.dispatchKeyEvent(event)
+
+    companion object {
+        /** 通知要打开的会话 */
+        const val SESSION = "session"
+    }
 }

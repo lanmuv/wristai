@@ -74,12 +74,24 @@ object Pickers {
         val options = mutableListOf<Pair<String, String>>("" to "跟随主模型")
         s.providers.filter { it.enabled }.forEach { p -> p.models.forEach { m -> options += "${p.id}\u0000$m" to "${p.name} · $m" } }
         val cur = if (s.auxModel.isBlank()) "" else "${s.auxProviderId}\u0000${s.auxModel}"
-        overlays.pick("辅助模型", options, cur, subtitle = { if (it.isEmpty()) "标题、追问、压缩、记忆提取用；建议选便宜快速的模型" else null }) { v ->
+        overlays.pick("辅助模型", options, cur, subtitle = { if (it.isEmpty()) "标题、追问、压缩、记忆提取、翻译用；建议选便宜快速的模型" else null }) { v ->
             if (v.isEmpty()) upd { it.copy(auxProviderId = "", auxModel = "") }
             else {
                 val (pid, m) = v.split('\u0000', limit = 2)
                 upd { it.copy(auxProviderId = pid, auxModel = m) }
             }
+        }
+    }
+
+    fun visionModel(overlays: Overlays) {
+        val s = app.settings.current
+        val options = mutableListOf("" to "自动")
+        s.providers.filter { it.enabled }.forEach { p -> p.models.filter { Caps.canSee(p.vendor, it) }.forEach { m -> options += "${p.id}\u0000$m" to "${p.name} · $m" } }
+        val a = s.agent
+        val cur = if (a.visionModel.isBlank()) "" else "${a.visionProviderId}\u0000${a.visionModel}"
+        overlays.pick("看图模型", options, cur, subtitle = { if (it.isEmpty()) "当前模型自己看；它看不了时交给 deepseek-flash" else null }) { v ->
+            val (pid, m) = if (v.isEmpty()) listOf("", "") else v.split('\u0000', limit = 2)
+            upd { it.copy(agent = it.agent.copy(visionProviderId = pid, visionModel = m)) }
         }
     }
 }
@@ -95,6 +107,9 @@ fun ProvidersPage(overlays: Overlays) {
         }
         item {
             ItemCard("辅助模型", if (s.auxModel.isBlank()) "跟随主模型" else s.auxModel, icon = WIcons.Bolt) { Pickers.auxModel(overlays) }
+        }
+        item {
+            ItemCard("用手机填 Key", "扫码在手机上粘贴，不用在手表上敲", icon = WIcons.Phone) { overlays.push { close -> PhonePage(keys = true, close = close) } }
         }
         item { SectionTitle("服务商") }
         s.providers.forEach { p ->

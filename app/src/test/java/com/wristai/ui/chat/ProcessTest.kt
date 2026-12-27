@@ -1,5 +1,6 @@
 package com.wristai.ui.chat
 
+import com.wristai.agent.Process
 import com.wristai.agent.Step
 import org.junit.Assert.assertEquals
 import org.junit.Test

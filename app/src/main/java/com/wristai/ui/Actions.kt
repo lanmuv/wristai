@@ -16,6 +16,13 @@ fun interface Permissions {
     fun request(permission: String, onGranted: () -> Unit)
 }
 
+/** 打开系统的文件选择（由 MainActivity 实现） */
+fun interface FilePicker {
+    fun open()
+}
+
+val LocalFilePicker = staticCompositionLocalOf { FilePicker { } }
+
 val LocalPermissions = staticCompositionLocalOf<Permissions> { Permissions { _, ok -> ok() } }
 
 object Actions {

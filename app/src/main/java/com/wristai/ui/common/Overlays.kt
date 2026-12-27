@@ -120,11 +120,12 @@ fun SwipeToClose(enabled: Boolean, onClose: () -> Unit, content: @Composable () 
 @Composable
 fun Page(title: String? = null, content: ScalingLazyListScope.() -> Unit) {
     val state = rememberScalingLazyListState(initialCenterItemIndex = 0)
+    val top = LocalPageActive.current
     Box(Modifier.fillMaxSize()) {
         ScalingLazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .crownScroll(state, LocalPageActive.current),
+                .crownScroll(state) { top },
             state = state,
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 30.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),

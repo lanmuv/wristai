@@ -1,6 +1,7 @@
 package com.wristai.ui.sessions
 
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -40,11 +41,11 @@ import java.util.Locale
 
 /** 会话列表（聊天页右滑进入）：收藏置顶，长按改名 / 收藏 / 删除 */
 @Composable
-fun SessionsScreen(active: Boolean, onOpened: () -> Unit) {
+fun SessionsScreen(active: () -> Boolean, onOpened: () -> Unit) {
     val app = WristApp.instance
     val engine = app.engine
     val overlays = LocalOverlays.current
-    val sessions by remember { app.db.sessions().observeAll().catch { engine.notify("读取会话列表失败") } }.collectAsState(emptyList())
+    val sessions by remember { app.db.sessions().observeAll().distinctUntilChanged().catch { engine.notify("读取会话列表失败") } }.collectAsState(emptyList())
     val current by engine.sessionId.collectAsState()
     var query by remember { mutableStateOf("") }
     val shown = if (query.isBlank()) sessions else sessions.filter { it.title.contains(query, ignoreCase = true) }
@@ -67,7 +68,7 @@ fun SessionsScreen(active: Boolean, onOpened: () -> Unit) {
         ScalingLazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .crownScroll(state, active && overlays.isEmpty),
+                .crownScroll(state) { active() && overlays.isEmpty },
             state = state,
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 30.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -93,7 +94,7 @@ fun SessionsScreen(active: Boolean, onOpened: () -> Unit) {
             items(shown, key = { it.id }) { s ->
                 ItemCard(
                     title = (if (s.starred) "★ " else "") + s.title,
-                    subtitle = timeLabel(s.updatedAt),
+                    subtitle = remember(s.updatedAt) { timeLabel(s.updatedAt) },
                     selected = s.id == current,
                     onLongClick = { actions(s) },
                 ) {

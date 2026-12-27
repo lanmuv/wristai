@@ -1,6 +1,8 @@
 package com.wristai.data.settings
 
 import androidx.compose.runtime.Immutable
+import com.wristai.llm.Caps
+import com.wristai.llm.LlmException
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -114,6 +116,13 @@ data class AgentSettings(
     /** 单次请求最多带的历史消息条数 */
     val historyLimit: Int = 200,
     val maxOutputTokens: Int = 8192,
+    /** 做网页（小工具、小游戏、图表），用腕上浏览器打开 */
+    val makePages: Boolean = true,
+    /** 回答完成后自动把外文的思考过程译成中文（多一次辅助调用） */
+    val translateThinking: Boolean = false,
+    /** 看图模型：填了就由它先看图片、写成文字再交给主模型；空表示主模型自己看 */
+    val visionProviderId: String = "",
+    val visionModel: String = "",
 )
 
 @Immutable
@@ -157,6 +166,10 @@ data class UiSettings(
     val showUsage: Boolean = false,
     /** 自动加载回答里的网络图片；关闭后点一下才加载 */
     val loadImages: Boolean = true,
+    /** 离开界面后，回答完成时发通知 */
+    val notifyDone: Boolean = true,
+    /** 有新版时提示，每天最多查一次 */
+    val updateReminder: Boolean = true,
 )
 
 @Immutable
@@ -176,7 +189,6 @@ data class AppSettings(
     val quickPhrases: List<String> = Presets.defaultPhrases(),
     val voice: VoiceSettings = VoiceSettings(),
     val ui: UiSettings = UiSettings(),
-    val lastSessionId: Long = 0,
     /** 设置格式版本，用于升级时迁移默认值 */
     val v: Int = 0,
 ) {
@@ -221,6 +233,11 @@ data class AppSettings(
                 ),
             )
         }
+        if (s.v < 5) {
+            // 没改过的内置角色换成新写的提示词，用户改过的不动
+            val fresh = Presets.defaultPersonas().associateBy { it.id }
+            s = s.copy(personas = s.personas.map { p -> if (p.prompt == Presets.OLD_PERSONAS[p.id]) fresh[p.id] ?: p else p })
+        }
         return s.copy(v = CURRENT_VERSION)
     }
 
@@ -233,6 +250,7 @@ data class AppSettings(
             model = if (providerId == id) next?.models?.firstOrNull().orEmpty() else model,
             auxProviderId = if (auxProviderId == id) "" else auxProviderId,
             auxModel = if (auxProviderId == id) "" else auxModel,
+            agent = if (agent.visionProviderId == id) agent.copy(visionProviderId = "", visionModel = "") else agent,
         )
     }
 
@@ -244,4 +262,20 @@ data class AppSettings(
     }
 }
 
-const val CURRENT_VERSION = 4
+/**
+ * 图片交给谁看。主模型自己能看时返回 null；它看不了时返回替它看的模型。
+ * DeepSeek 的 v4-pro 收到图片既不看也不报错，会编一张图出来（2026-12 实测），所以不能发过去试试再说。
+ */
+fun AppSettings.visionTarget(): Pair<ProviderConfig, String>? {
+    val main = provider
+    val chosen = providers.firstOrNull { it.enabled && it.id == agent.visionProviderId && it.apiKey.isNotBlank() }
+    if (chosen != null && agent.visionModel.isNotBlank()) {
+        return if (chosen.id == main?.id && agent.visionModel == model) null else chosen to agent.visionModel
+    }
+    if (main == null || Caps.canSee(main.vendor, model)) return null
+    val deepSeek = providers.firstOrNull { it.enabled && it.officialDeepSeek && it.apiKey.isNotBlank() }
+        ?: throw LlmException("当前模型看不了图片。换一个能看图的模型，或在 设置 → Agent 功能 → 看图模型 里选一个")
+    return deepSeek to "deepseek-flash"
+}
+
+const val CURRENT_VERSION = 5

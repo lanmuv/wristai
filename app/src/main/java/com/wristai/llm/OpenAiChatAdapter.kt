@@ -40,7 +40,12 @@ object OpenAiChatAdapter : ProtocolAdapter {
                 req.history.forEach { m ->
                     addJsonObject {
                         put("role", m.role)
-                        put("content", m.text)
+                        if (m.images.isEmpty()) put("content", m.text) else putJsonArray("content") {
+                            m.images.forEach { i ->
+                                addJsonObject { put("type", "image_url"); putJsonObject("image_url") { put("url", i.dataUrl) } }
+                            }
+                            addJsonObject { put("type", "text"); put("text", m.text) }
+                        }
                         if (withReasoning && m.role == "assistant" && m.reasoning.isNotBlank()) {
                             put("reasoning_content", m.reasoning)
                         }
@@ -134,6 +139,7 @@ object OpenAiChatAdapter : ProtocolAdapter {
         private val calls = sortedMapOf<Int, Call>()
         private var finish: String? = null
         private var searchAnnounced = false
+        private val progress = ArgsProgress()
 
         override fun onEvent(ev: SseEvent): List<LlmEvent> {
             if (ev.data.trim() == "[DONE]") {
@@ -191,6 +197,7 @@ object OpenAiChatAdapter : ProtocolAdapter {
                 tc.obj("function")?.let { f ->
                     f.str("name")?.takeIf { it.isNotEmpty() }?.let { call.name = it }
                     f.str("arguments")?.let { call.args.append(it) }
+                    progress.of(call.name, call.args.length)?.let { out += it }
                 }
             }
             // OpenRouter：url_citation 注释

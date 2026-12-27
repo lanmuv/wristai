@@ -34,6 +34,16 @@ object WIcons {
     val Keyboard = icon(
         "keyboard", "M3,6h18v12H3z", "M7,10h0.01", "M11,10h0.01", "M15,10h0.01", "M8,14h8",
     )
+    /** 小键盘上带 A：换成内置英文键盘 */
+    val Letters = icon("letters", "M3,18l4,-12l4,12", "M4.4,14h5.2", "M17.5,11a3.5,3.5 0,1 0,0.01 0z", "M21,11v7")
+    val Shift = icon("shift", "M12,4l8,8h-4.5v7h-7v-7H4z")
+    val ShiftOn = icon("shiftOn", "M12,4l8,8h-4.5v7h-7v-7H4z", stroke = false)
+    val Space = icon("space", "M4,10v5h16v-5")
+    val Paste = icon("paste", "M8,5H5v16h14V5h-3", "M9,3h6v4H9z", "M9,12h6", "M9,16h4")
+    val File = icon("file", "M6,3h8l5,5v13H6z", "M14,3v5h5")
+    val Phone = icon("phone", "M7,3h10v18H7z", "M11,18h2")
+    val Chart = icon("chart", "M4,20h16", "M7,16v-5", "M12,16V5", "M17,16v-8")
+    val Tune = icon("tune", "M4,8h9", "M17,8h3", "M15,6v4", "M4,16h3", "M11,16h9", "M9,14v4")
     val Send = icon("send", "M4,12l16,-8l-6,16l-3,-7z", "M11,13l9,-9")
     val Speaker = icon("speaker", "M4,9h4l5,-4v14l-5,-4H4z", "M16,9a4,4 0,0 1,0 6", "M19,6a8,8 0,0 1,0 12")
     val Globe = icon("globe", "M12,3a9,9 0,1 0,0.01 0z", "M3,12h18", "M12,3c3,3.5 3,14.5 0,18", "M12,3c-3,3.5 -3,14.5 0,18")
@@ -48,5 +58,5 @@ object WIcons {
     val Check = icon("check", "M5,12l5,5l9,-10")
     val Close = icon("close", "M6,6l12,12", "M18,6L6,18")
     val Eye = icon("eye", "M2,12c3,-6 17,-6 20,0c-3,6 -17,6 -20,0z", "M12,9.5a2.5,2.5 0,1 0,0.01 0z")
-    val Del = icon("del", "M9,6h11v12H9l-6,-6z", "M12,10l4,4", "M16,10l-4,4")
+    val Del = icon("del", "M9,5h12v14H9l-7,-7z", "M12.5,9.5l5,5", "M17.5,9.5l-5,5")
 }

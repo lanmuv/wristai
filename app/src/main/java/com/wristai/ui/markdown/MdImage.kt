@@ -318,7 +318,7 @@ fun MdImage(alt: String, url: String, widthDp: Int? = null) {
 /** 全屏看图：双指缩放、拖动，双击放大 / 还原；未放大时右滑关闭 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ImageViewer(bmp: ImageBitmap, alt: String, close: () -> Unit) {
+internal fun ImageViewer(bmp: ImageBitmap, alt: String, close: () -> Unit) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     val state = rememberTransformableState { zoom, pan, _ ->

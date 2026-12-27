@@ -1,5 +1,9 @@
-# 本应用自己的代码全部预编译（Compose 等库自带基线配置，AGP 会合并进 APK）。
-# 侧载安装时由 ProfileInstaller 写入配置，系统空闲时按它 AOT 编译：
-# 长时间没打开后回来，滑动列表不必再从解释执行 / JIT 开始热身。
-HSPLcom/wristai/**->**(**)**
-Lcom/wristai/**;
+# 启动、滑动会话和显示 Markdown 时要用到的代码，安装后提前编译
+HSPLcom/wristai/ui/**->**(**)**
+HSPLcom/wristai/data/db/**->**(**)**
+HSPLcom/wristai/agent/ChatEngine;->**(**)**
+HSPLcom/wristai/agent/ChatEngine$Accumulator;->**(**)**
+HSPLcom/wristai/agent/Process;->**(**)**
+HSPLcom/wristai/agent/StoredTools$Companion;->**(**)**
+Lcom/wristai/ui/**;
+Lcom/wristai/data/db/**;

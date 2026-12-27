@@ -5,15 +5,19 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.SystemClock
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.wristai.agent.ChatEngine
 import com.wristai.data.db.AppDb
+import com.wristai.data.db.MsgStatus
 import com.wristai.data.settings.SettingsRepo
 import com.wristai.llm.Http
+import com.wristai.service.Notices
 import com.wristai.voice.VoiceManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
 
@@ -37,6 +41,27 @@ class WristApp : Application() {
         engine = ChatEngine(this)
         voice = VoiceManager(this)
         watchConnections()
+        watchAnswers()
+    }
+
+    val inForeground get() = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+
+    /** 不在前台时，回答好了、出错了、在等用户选择都发通知；回到前台就收掉 */
+    private fun watchAnswers() {
+        fun away() = !inForeground && settings.current.ui.notifyDone
+        engine.scope.launch {
+            engine.ended.collect { m ->
+                if (!away()) return@collect
+                val title = db.sessions().get(m.sessionId)?.title ?: return@collect
+                Notices.show(this@WristApp, m.sessionId, if (m.status == MsgStatus.DONE) title else "回答没有完成", m.content.ifBlank { m.error })
+            }
+        }
+        engine.scope.launch {
+            engine.ask.filterNotNull().collect { if (away()) Notices.show(this@WristApp, it.sessionId, "等你回答", it.question) }
+        }
+        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onStart(owner: LifecycleOwner) = Notices.clear(this@WristApp)
+        })
     }
 
     /**

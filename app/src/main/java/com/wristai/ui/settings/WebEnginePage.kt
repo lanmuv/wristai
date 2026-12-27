@@ -2,16 +2,8 @@ package com.wristai.ui.settings
 
 import android.app.Activity
 import android.content.Intent
-import android.graphics.Bitmap
 import android.net.Uri
 import android.view.WindowManager
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -21,17 +13,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.EncodeHintType
-import com.google.zxing.qrcode.QRCodeWriter
 import com.wristai.ui.common.ActionButton
 import com.wristai.ui.common.Hint
 import com.wristai.ui.common.ItemCard
@@ -171,21 +154,8 @@ fun WebEnginePage(overlays: Overlays) {
 @Composable
 private fun EngineLinkPage(url: String) = Page("用手机下载") {
     item {
-        val image = remember(url) { qrCode(url).asImageBitmap() }
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Image(
-                image, "下载地址二维码",
-                Modifier.background(Color.White, RoundedCornerShape(10.dp)).padding(6.dp).size(116.dp),
-                filterQuality = FilterQuality.None,
-            )
-        }
+        QrImage(url)
     }
     item { Hint("用手机扫码下载安装包，再用当初安装本应用的方法装到手表上") }
     item { Hint(url) }
-}
-
-private fun qrCode(text: String): Bitmap {
-    val m = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 0, 0, mapOf(EncodeHintType.MARGIN to 0))
-    val pixels = IntArray(m.width * m.height) { if (m[it % m.width, it / m.width]) android.graphics.Color.BLACK else android.graphics.Color.WHITE }
-    return Bitmap.createBitmap(pixels, m.width, m.height, Bitmap.Config.ARGB_8888)
 }

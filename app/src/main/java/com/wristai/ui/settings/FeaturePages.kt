@@ -162,13 +162,16 @@ fun AgentPage(overlays: Overlays) {
         if (a.memory) {
             item { ToggleCard("自动提取记忆", a.autoMemory, "每轮结束额外调用一次辅助模型") { v -> set { it.copy(autoMemory = v) } } }
         }
+        item { ToggleCard("自动翻译思考", a.translateThinking, "思考过程是外文时译成中文，多一次辅助调用。关着也能在思考里手动点翻译") { v -> set { it.copy(translateThinking = v) } } }
         item { ItemCard("辅助模型", if (s.auxModel.isBlank()) "跟随主模型" else s.auxModel) { Pickers.auxModel(overlays) } }
+        item { ItemCard("看图模型", a.visionModel.ifBlank { "自动" }) { Pickers.visionModel(overlays) } }
         item { SectionTitle("工具") }
         item {
             ToggleCard("运行代码（QuickJS）", a.runJs, if (QuickJs.available) "本地执行 JS 做精确计算" else "此设备不可用") { v ->
                 set { it.copy(runJs = v) }
             }
         }
+        item { ToggleCard("做网页", a.makePages, "做小工具、小游戏和图表，用腕上浏览器打开") { v -> set { it.copy(makePages = v) } } }
         item { ToggleCard("读取网页", a.fetchUrl, "抓取网页正文") { v -> set { it.copy(fetchUrl = v) } } }
         if (a.fetchUrl) {
             item {

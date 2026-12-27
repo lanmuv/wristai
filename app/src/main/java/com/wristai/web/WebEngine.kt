@@ -78,6 +78,9 @@ object WebEngine {
     /** 能配合使用的最低版本。1.2 起认识 [NEED_BODY]，旧版不认识也不影响 */
     const val MIN_VERSION = 1L
 
+    /** 从这个版本（1.5）起能显示交过去的 HTML */
+    const val HTML_VERSION = 6L
+
     private val app: Context get() = WristApp.instance
 
     /** 已装的版本号；没装，或者签名不对（冒名的包）时返回 null */
@@ -111,7 +114,19 @@ object WebEngine {
     private val opening = PageOpening()
 
     /** 在手表上显示网页，用户关掉后返回。上一个还没显示出来时再点不算 */
-    suspend fun browse(activity: ComponentActivity, url: String, onOpening: () -> Unit): Unit = withContext(Dispatchers.Main.immediate) {
+    suspend fun browse(activity: ComponentActivity, url: String, onOpening: () -> Unit) = open(activity, onOpening) {
+        putString(URL, url)
+        putString(TITLE, url.toHttpUrlOrNull()?.host.orEmpty())
+    }
+
+    /** 显示 AI 做的网页。和打开链接一样在隐私模式里，读不到登录状态，也连不到局域网 */
+    suspend fun show(activity: ComponentActivity, title: String, html: String, onOpening: () -> Unit) = open(activity, onOpening) {
+        putString(URL, "")
+        putString(TITLE, title)
+        putText(HTML, html)
+    }
+
+    private suspend fun open(activity: ComponentActivity, onOpening: () -> Unit, content: Bundle.() -> Unit): Unit = withContext(Dispatchers.Main.immediate) {
         val token = opening.begin() ?: return@withContext
         // 网页还没显示出来时，点链接的界面没了就不用再等；显示出来以后，底下的界面被系统回收或重建不能把网页带走
         val job = currentCoroutineContext()[Job]
@@ -126,8 +141,7 @@ object WebEngine {
                 activity.lifecycle.removeObserver(gone)
                 opening.release(token)
             }) {
-                putString(URL, url)
-                putString(TITLE, url.toHttpUrlOrNull()?.host.orEmpty())
+                content()
                 // 这里不用网页源码。不说明的话，点「完成」要等内核取完整页源码才能回来
                 putBoolean(NEED_BODY, false)
             }
@@ -327,6 +341,7 @@ object WebEngine {
     private const val ID = "id"
     private const val URL = "url"
     private const val TITLE = "title"
+    private const val HTML = "html"
     private const val NEED_BODY = "needBody"
     private const val JS = "js"
     private const val MAX_WAIT = "maxWait"

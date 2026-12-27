@@ -14,7 +14,7 @@ import com.wristai.data.settings.Vendor
 import com.wristai.llm.OpenAiChatAdapter
 import com.wristai.llm.parseObj
 import com.wristai.search.SearchClient
-import com.wristai.ui.chat.Process
+import com.wristai.agent.Process
 import com.wristai.ui.markdown.MdBlock
 import com.wristai.ui.markdown.MdInline
 import com.wristai.ui.markdown.MdParser

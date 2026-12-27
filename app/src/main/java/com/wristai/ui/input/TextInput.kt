@@ -214,9 +214,9 @@ private fun ImeLayout(
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             RoundButton(WIcons.Close, "取消", size = 34.dp, onClick = onCancel)
-            RoundButton(WIcons.Copy, "粘贴", size = 34.dp, onClick = onPaste)
+            RoundButton(WIcons.Paste, "粘贴", size = 34.dp, onClick = onPaste)
             RoundButton(WIcons.Mic, "语音输入", size = 34.dp, onClick = onMic)
-            RoundButton(WIcons.Spark, "英文键盘", size = 34.dp, onClick = onAscii)
+            RoundButton(WIcons.Letters, "内置英文键盘", size = 34.dp, onClick = onAscii)
             if (req.secret) RoundButton(WIcons.Eye, "显示", size = 34.dp, onClick = onToggleReveal)
         }
         Spacer(Modifier.height(8.dp))
@@ -372,16 +372,16 @@ private fun AsciiLayout(
         chars(letters[0]),
         chars(letters[1]),
         chars(letters[2]),
-        listOf(K(if (page == 1) "⇩" else "⇧", 1.4f, dark = true) { page = if (page == 1) 0 else 1 }) +
+        listOf(K("大小写", 1.4f, icon = if (page == 1) WIcons.ShiftOn else WIcons.Shift, dark = true) { page = if (page == 1) 0 else 1 }) +
             chars(letters[3]) +
             listOf(K("⌫", 1.4f, icon = WIcons.Del, dark = true, long = onClear, tap = onDelete)),
         listOf(K(if (page == 2) "abc" else "#+=", 1.5f, dark = true) { page = if (page == 2) 0 else 2 }) +
-            chars("-_./:") + listOf(K("空格", 2f, dark = true) { onKey(" ") }),
+            chars("-_./:") + listOf(K("空格", 2f, icon = WIcons.Space, dark = true) { onKey(" ") }),
         listOf(
             K("取消", 1f, icon = WIcons.Close, dark = true, tap = onCancel),
-            K("粘贴", 1f, icon = WIcons.Copy, dark = true, tap = onPaste),
+            K("粘贴", 1f, icon = WIcons.Paste, dark = true, tap = onPaste),
             K("语音", 1f, icon = WIcons.Mic, dark = true, tap = onMic),
-            K("系统键盘", 1f, icon = WIcons.Keyboard, dark = true, tap = onSystemKeyboard),
+            K("换成系统输入法", 1f, icon = WIcons.Keyboard, dark = true, tap = onSystemKeyboard),
             K("确定", 1.3f, icon = WIcons.Check, tap = onDone),
         ),
     )
@@ -486,7 +486,7 @@ private fun KeyCell(k: K, modifier: Modifier, accent: Color) {
         contentAlignment = Alignment.Center,
     ) {
         if (k.icon != null) {
-            Icon(k.icon, k.label, Modifier.size(14.dp), tint = if (primary) Color.Black else Color.White)
+            Icon(k.icon, k.label, Modifier.size(17.dp), tint = if (primary) Color.Black else Color.White)
         } else {
             Text(k.label, fontSize = if (k.label.length > 1) 10.sp else 13.sp, color = Color.White, maxLines = 1)
         }

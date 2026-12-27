@@ -54,9 +54,20 @@ object AnthropicAdapter : ProtocolAdapter {
                     }
                     addJsonObject {
                         put("role", m.role)
-                        if (claudeCache && i == req.history.lastIndex) {
+                        val mark = claudeCache && i == req.history.lastIndex
+                        if (mark || m.images.isNotEmpty()) {
                             putJsonArray("content") {
-                                addJsonObject { put("type", "text"); put("text", m.text); putJsonObject("cache_control") { put("type", "ephemeral") } }
+                                m.images.forEach { image ->
+                                    addJsonObject {
+                                        put("type", "image")
+                                        putJsonObject("source") { put("type", "base64"); put("media_type", image.mime); put("data", image.base64) }
+                                    }
+                                }
+                                addJsonObject {
+                                    put("type", "text")
+                                    put("text", m.text)
+                                    if (mark) putJsonObject("cache_control") { put("type", "ephemeral") }
+                                }
                             }
                         } else put("content", m.text)
                     }
@@ -223,6 +234,7 @@ object AnthropicAdapter : ProtocolAdapter {
     ) {
         /** Claude 联网回答的引用标注：回传时少了它就算改动过历史，后面的思考块会被拒收 */
         val citations = mutableListOf<JsonObject>()
+        val progress = ArgsProgress()
     }
 
     /** 把一次服务端联网调用转成时间线上的一步 */
@@ -360,7 +372,10 @@ object AnthropicAdapter : ProtocolAdapter {
                         "thinking_delta" -> d.str("thinking")?.let { b.acc.append(it); out += LlmEvent.Reasoning(it) }
                         "signature_delta" -> d.str("signature")?.let { b.signature += it }
                         "text_delta" -> d.str("text")?.let { b.acc.append(it); out += LlmEvent.Text(it) }
-                        "input_json_delta" -> d.str("partial_json")?.let { b.acc.append(it) }
+                        "input_json_delta" -> d.str("partial_json")?.let {
+                            b.acc.append(it)
+                            if (b.type == "tool_use") b.progress.of(b.start.str("name").orEmpty(), b.acc.length)?.let { p -> out += p }
+                        }
                         "citations_delta" -> d.obj("citation")?.let { c ->
                             b.citations += c
                             c.str("url")?.let {

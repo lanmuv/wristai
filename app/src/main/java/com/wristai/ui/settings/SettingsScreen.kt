@@ -33,7 +33,7 @@ import com.wristai.web.WebEngine
 
 /** 设置首页（聊天页左滑进入），各项点进去是全屏二级页 */
 @Composable
-fun SettingsScreen(active: Boolean) {
+fun SettingsScreen(active: () -> Boolean) {
     val app = WristApp.instance
     val s = LocalSettings.current
     val overlays = LocalOverlays.current
@@ -50,7 +50,7 @@ fun SettingsScreen(active: Boolean) {
         ScalingLazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .crownScroll(state, active && overlays.isEmpty),
+                .crownScroll(state) { active() && overlays.isEmpty },
             state = state,
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 30.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -62,6 +62,9 @@ fun SettingsScreen(active: Boolean) {
                 ItemCard("模型服务", "${s.provider?.name ?: "未配置"} · ${s.model}", icon = WIcons.Spark) {
                     overlays.push { ProvidersPage(overlays) }
                 }
+            }
+            item {
+                ItemCard("用手机填 Key", "扫码在手机上粘贴", icon = WIcons.Phone) { overlays.push { close -> PhonePage(keys = true, close = close) } }
             }
             item {
                 ItemCard("思考强度", s.effort.label, icon = WIcons.Brain) { Pickers.effort(overlays) }
@@ -78,11 +81,14 @@ fun SettingsScreen(active: Boolean) {
             }
             item {
                 val a = s.agent
-                val on = listOf(a.followUps, a.compress, a.memory, a.runJs, a.fetchUrl, a.time, a.weather, a.device, a.askUser, a.calendar).count { it }
+                val on = listOf(a.followUps, a.compress, a.memory, a.runJs, a.fetchUrl, a.time, a.weather, a.device, a.askUser, a.calendar, a.makePages).count { it }
                 ItemCard("Agent 功能", "已开启 $on 项", icon = WIcons.Bolt) { overlays.push { AgentPage(overlays) } }
             }
             item {
                 ItemCard("网页内核", if (engineReady) "腕上浏览器 · 可打开链接" else "未安装", icon = WIcons.Globe) { overlays.push { WebEnginePage(overlays) } }
+            }
+            item {
+                ItemCard("做好的网页", "AI 做的小工具和小游戏", icon = WIcons.File) { overlays.push { MadePagesPage(overlays) } }
             }
             item {
                 ItemCard("长期记忆", "${memCount.size} 条", icon = WIcons.Brain) { overlays.push { MemoryPage(overlays) } }
@@ -104,7 +110,10 @@ fun SettingsScreen(active: Boolean) {
                 }
             }
             item {
-                ItemCard("通用", "亮屏、后台、震动、表冠", icon = WIcons.Keyboard) { overlays.push { GeneralPage(overlays) } }
+                ItemCard("通用", "亮屏、后台、通知、表冠", icon = WIcons.Tune) { overlays.push { GeneralPage(overlays) } }
+            }
+            item {
+                ItemCard("用量统计", "每天、每个模型用了多少 token", icon = WIcons.Chart) { overlays.push { UsagePage(overlays) } }
             }
             item {
                 ItemCard("备份与恢复", "导出 / 导入设置", icon = WIcons.Copy) { overlays.push { BackupPage(overlays) } }

@@ -6,14 +6,19 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlin.math.abs
 
 /**
  * 表冠总线：在 Activity 层直接截获表冠事件，不经过 Compose 焦点系统
@@ -104,26 +109,49 @@ object CrownBus {
 }
 
 /**
- * 让列表接收表冠滚动。[active] 为 true 时注册为当前目标。
+ * 让列表接收表冠滚动。[active] 为 true 时注册为当前目标；传函数是为了左右翻页开始和结束时不用重组整个页面。
  * [reverse]：倒序列表（聊天页）里「向末尾」是往上，需要反向。
+ *
+ * 表冠一格就是几十个像素，直接跳过去看着一顿一顿的，所以每帧走剩下距离的一部分。
  */
 @Composable
-fun Modifier.crownScroll(state: ScrollableState, active: Boolean = true, reverse: Boolean = false): Modifier {
+fun Modifier.crownScroll(state: ScrollableState, reverse: Boolean = false, active: () -> Boolean): Modifier {
     val ui = LocalSettings.current.ui
     CrownBus.speed = ui.crownSpeed
     CrownBus.reverse = ui.crownReverse
     val maxPx = with(LocalDensity.current) { 120.dp.toPx() }
     val currentState = rememberUpdatedState(state)
+    val currentActive = rememberUpdatedState(active)
     val rev = rememberUpdatedState(reverse)
-    DisposableEffect(active) {
-        val owner = Any()
-        if (active) {
+    LaunchedEffect(Unit) {
+        snapshotFlow { currentActive.value() }.collectLatest { on ->
+            if (!on) return@collectLatest
+            val owner = Any()
+            val wake = Channel<Unit>(Channel.CONFLATED)
+            var left = 0f
             CrownBus.register(owner) { px ->
                 val d = px.coerceIn(-maxPx, maxPx) * if (rev.value) -1f else 1f
-                currentState.value.dispatchRawDelta(d)
+                // 反方向转时马上掉头，不用先走完剩下的
+                left = if (left * d < 0) d else (left + d).coerceIn(-maxPx * 4, maxPx * 4)
+                wake.trySend(Unit)
+            }
+            try {
+                while (true) {
+                    wake.receive()
+                    while (left != 0f) {
+                        withFrameNanos { }
+                        val step = glideStep(left)
+                        left -= step
+                        // 到头了
+                        if (currentState.value.dispatchRawDelta(step) == 0f) left = 0f
+                    }
+                }
+            } finally {
+                CrownBus.unregister(owner)
             }
         }
-        onDispose { CrownBus.unregister(owner) }
     }
     return this
 }
+
+internal fun glideStep(left: Float): Float = if (abs(left) < 3f) left else left * 0.38f

@@ -6,12 +6,21 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import java.util.Base64
 
 /** text 始终含纯文本后备。[replay] 是这条回答当时的原始消息（协议原生格式），有它就逐字回传、不用 text。 */
 data class HistMsg(
     val role: String, val text: String, val reasoning: String = "",
     val replay: JsonArray? = null,
+    /** 用户消息带的图片，放在文字前面 */
+    val images: List<ImagePart> = emptyList(),
 )
+
+/** 一张图片。内容用到时才读，同一条回答里多次请求只读一次 */
+class ImagePart(val mime: String, private val read: () -> ByteArray) {
+    val base64: String by lazy { Base64.getEncoder().encodeToString(read()) }
+    val dataUrl get() = "data:$mime;base64,$base64"
+}
 
 /** 本轮工具循环中产生的条目，原样回传给同一个协议 */
 sealed interface TurnItem {
@@ -68,6 +77,8 @@ sealed interface LlmEvent {
         /** 完整的明文结果（搜索摘要 / 网页正文），后续对话时回传给模型 */
         val result: String = "",
     ) : LlmEvent
+    /** 模型正在写工具参数，写了 [chars] 个字。做网页要写一分钟，得让人看到在动 */
+    data class ToolProgress(val name: String, val chars: Int) : LlmEvent
     data class ToolCall(val id: String, val name: String, val args: String) : LlmEvent
     /**
      * input 含缓存命中的部分；cached 是其中命中缓存的 token 数。

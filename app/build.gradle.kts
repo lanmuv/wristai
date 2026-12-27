@@ -97,6 +97,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-process:2.8.7")
     implementation("androidx.core:core-ktx:1.13.1")
+    // 安装后按 baseline-prof.txt 提前编译常用代码，第一次滑动就不卡
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 
     implementation("androidx.room:room-runtime:$room")
     implementation("androidx.room:room-ktx:$room")

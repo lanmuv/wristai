@@ -36,7 +36,10 @@ object ResponsesAdapter : ProtocolAdapter {
                     if (withReasoning && m.role == "assistant" && m.reasoning.isNotBlank()) add(reasoningItem(m.reasoning))
                     addJsonObject {
                         put("role", m.role)
-                        put("content", m.text)
+                        if (m.images.isEmpty()) put("content", m.text) else putJsonArray("content") {
+                            m.images.forEach { i -> addJsonObject { put("type", "input_image"); put("image_url", i.dataUrl) } }
+                            addJsonObject { put("type", "input_text"); put("text", m.text) }
+                        }
                     }
                 }
                 req.turn.forEach { item ->

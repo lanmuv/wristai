@@ -46,15 +46,18 @@ import com.wristai.ui.common.OverlayLayer
 import com.wristai.ui.common.Overlays
 import com.wristai.ui.sessions.SessionsScreen
 import com.wristai.ui.settings.SettingsScreen
+import com.wristai.ui.settings.UpdateReminder
 import com.wristai.ui.theme.WristTheme
 import com.wristai.ui.voice.VoiceOverlay
 import com.wristai.web.WebEngine
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 
 /** 三页横向导航：0 会话列表（右滑进入）· 1 聊天（默认）· 2 设置（左滑进入） */
 @Composable
-fun AppRoot(permissions: Permissions) {
+fun AppRoot(permissions: Permissions, files: FilePicker, shared: MutableStateFlow<SharedText?>) {
     val app = WristApp.instance
     val settings by app.settings.state.collectAsState()
     val warning by app.settings.warning.collectAsState()
@@ -69,6 +72,7 @@ fun AppRoot(permissions: Permissions) {
             LocalSettings provides settings,
             LocalOverlays provides overlays,
             LocalPermissions provides permissions,
+            LocalFilePicker provides files,
             LocalUriHandler provides rememberLinks(),
         ) {
             val pager = rememberPagerState(initialPage = 1) { 3 }
@@ -81,7 +85,8 @@ fun AppRoot(permissions: Permissions) {
                     beyondViewportPageCount = 1,
                     userScrollEnabled = overlays.isEmpty,
                 ) { page ->
-                    val active = pager.currentPage == page && !pager.isScrollInProgress
+                    // 传函数而不是值：左右翻页开始和结束时，三个页面都不用重组
+                    val active = remember(page) { { pager.currentPage == page && !pager.isScrollInProgress } }
                     when (page) {
                         0 -> SessionsScreen(active) { scope.launch { pager.animateScrollToPage(1) } }
                         1 -> ChatScreen(active)
@@ -112,8 +117,18 @@ fun AppRoot(permissions: Permissions) {
             val sid by app.engine.sessionId.collectAsState()
             LaunchedEffect(sid) { if (pager.currentPage != 1) pager.animateScrollToPage(1) }
 
+            // 别的应用选中或分享过来的文字
             LaunchedEffect(Unit) {
-                if (settings.voice.autoListen) {
+                shared.filterNotNull().collect {
+                    shared.value = null
+                    overlays.clear()
+                    Incoming.show(overlays, it)
+                }
+            }
+            UpdateReminder(overlays)
+
+            LaunchedEffect(Unit) {
+                if (settings.voice.autoListen && overlays.isEmpty && shared.value == null) {
                     delay(400)
                     Actions.voiceAsk(overlays, permissions)
                 }

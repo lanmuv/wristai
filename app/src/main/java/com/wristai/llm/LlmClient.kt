@@ -77,21 +77,26 @@ object LlmClient {
      * 非交互的辅助调用：收集全部正文（标题、追问、压缩等）。
      * [allowTruncated]：只取开头一部分就够用的调用（如标题），达到长度上限时返回已收到的正文
      */
-    suspend fun complete(req: LlmRequest, allowTruncated: Boolean = false): String {
+    suspend fun complete(req: LlmRequest, allowTruncated: Boolean = false, onUsage: (LlmEvent.Usage) -> Unit = {}): String {
         val sb = StringBuilder()
         var completed = false
+        var usage = LlmEvent.Usage(0, 0)
         try {
             stream(req).collect {
                 when (it) {
                     is LlmEvent.Text -> sb.append(it.text)
                     is LlmEvent.Completed -> completed = it.stopReason.lowercase() in setOf("end_turn", "stop", "stop_sequence")
                     is LlmEvent.ToolCall -> throw LlmException("辅助调用意外返回了工具请求")
+                    // 有的服务每个分片都带累计用量，取最大值
+                    is LlmEvent.Usage -> usage = LlmEvent.Usage(maxOf(usage.input, it.input), maxOf(usage.output, it.output), maxOf(usage.cached, it.cached))
                     else -> Unit
                 }
             }
         } catch (e: LlmException) {
             if (allowTruncated && e.truncated && sb.isNotBlank()) return sb.toString().trim()
             throw e
+        } finally {
+            if (usage.input > 0 || usage.output > 0) onUsage(usage)
         }
         if (!completed) throw LlmException("辅助调用未正常完成")
         return sb.toString().trim()

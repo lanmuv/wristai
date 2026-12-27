@@ -8,8 +8,9 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [SessionEntity::class, MessageEntity::class, MemoryEntity::class, ReplayEntity::class],
-    version = 5,
+    entities = [SessionEntity::class, MessageEntity::class, MemoryEntity::class, ReplayEntity::class,
+        TranslationEntity::class, UsageEntity::class],
+    version = 6,
     exportSchema = true,
 )
 abstract class AppDb : RoomDatabase() {
@@ -17,6 +18,8 @@ abstract class AppDb : RoomDatabase() {
     abstract fun messages(): MessageDao
     abstract fun memories(): MemoryDao
     abstract fun replays(): ReplayDao
+    abstract fun translations(): TranslationDao
+    abstract fun usage(): UsageDao
 
     companion object {
         /** 2：消息加总耗时 durationMs */
@@ -54,9 +57,33 @@ abstract class AppDb : RoomDatabase() {
             }
         }
 
+        /** 6：消息附件、思考译文、按天的用量（用现有的消息算出以前的） */
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE messages ADD COLUMN extraChars INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `translations` (`messageId` INTEGER NOT NULL, `start` INTEGER NOT NULL, `text` TEXT NOT NULL, " +
+                        "PRIMARY KEY(`messageId`, `start`), FOREIGN KEY(`messageId`) REFERENCES `messages`(`id`) " +
+                        "ON UPDATE NO ACTION ON DELETE CASCADE )",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `usage` (`day` TEXT NOT NULL, `model` TEXT NOT NULL, `answers` INTEGER NOT NULL, " +
+                        "`requests` INTEGER NOT NULL, `input` INTEGER NOT NULL, `cached` INTEGER NOT NULL, `output` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`day`, `model`))",
+                )
+                db.execSQL(
+                    "INSERT INTO `usage` (day, model, answers, requests, input, cached, output) " +
+                        "SELECT date(createdAt / 1000, 'unixepoch', 'localtime') AS d, model, SUM(status = 0), SUM(MAX(requests, 1)), " +
+                        "SUM(inputTokens), SUM(cachedTokens), SUM(outputTokens) FROM messages " +
+                        "WHERE role = 'assistant' AND (inputTokens > 0 OR outputTokens > 0) GROUP BY d, model",
+                )
+            }
+        }
+
         fun create(context: Context): AppDb =
             Room.databaseBuilder(context, AppDb::class.java, "wristai.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .build()
     }
 }
