@@ -13,6 +13,7 @@ import com.wristai.llm.awaitUse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.security.MessageDigest
@@ -48,7 +49,11 @@ object Updater {
         val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
         val file = File(dir, info.apk)
-        firstWorking(UpdateSource.APP.apkUrls(info.versionName, info.apk)) { fetch(it, file, info, onProgress) }
+        val urls = UpdateSource.APP.apkUrls(info.versionName, info.apk)
+        firstWorking(urls) { url ->
+            val client = UpdateSource.client.let { if (url == urls.last()) it else UpdateSource.impatient(it) }
+            fetch(client, url, file, info, onProgress)
+        }
         // 再确认是本应用、且确实是更新的版本（防止清单和安装包不一致，装了又提示更新的循环）
         val pkg = ctx.packageManager.getPackageArchiveInfo(file.path, 0)
         if (pkg == null || pkg.packageName != ctx.packageName || pkg.longVersionCode <= BuildConfig.VERSION_CODE ||
@@ -60,8 +65,8 @@ object Updater {
     }
 
     /** 下载到 [file] 并核对校验值 */
-    private suspend fun fetch(url: String, file: File, info: LatestInfo, onProgress: (Int) -> Unit) {
-        UpdateSource.client.newCall(Request.Builder().url(url).build()).awaitUse { r ->
+    private suspend fun fetch(client: OkHttpClient, url: String, file: File, info: LatestInfo, onProgress: (Int) -> Unit) {
+        client.newCall(Request.Builder().url(url).build()).awaitUse { r ->
             if (!r.isSuccessful) throw LlmException("下载失败 HTTP ${r.code}")
             val body = r.body ?: throw LlmException("下载失败")
             val total = body.contentLength().takeIf { it > 0 } ?: info.size

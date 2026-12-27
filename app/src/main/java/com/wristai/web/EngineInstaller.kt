@@ -118,7 +118,10 @@ object EngineInstaller {
         onProgress: (Int) -> Unit,
         retryDelay: Long = 2_000,
         client: OkHttpClient = UpdateSource.client,
-    ) = firstWorking(urls) { url -> fetchFrom(url, part, size, onProgress, if (url == urls.last()) 3 else 2, retryDelay, client) }
+    ) = firstWorking(urls) { url ->
+        if (url == urls.last()) fetchFrom(url, part, size, onProgress, 3, retryDelay, client)
+        else fetchFrom(url, part, size, onProgress, 1, retryDelay, UpdateSource.impatient(client))
+    }
 
     private suspend fun fetchFrom(
         url: String,

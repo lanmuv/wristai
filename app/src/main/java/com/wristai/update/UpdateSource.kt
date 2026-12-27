@@ -44,6 +44,9 @@ internal class UpdateSource(repo: String, private val backup: String, private va
         val client: OkHttpClient by lazy {
             Http.client.newBuilder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).build()
         }
+
+        /** 后面还有备用地址时用。GitHub 的下载服务器有 4 个 IP，连不上时每个都要等满超时，等 10 秒就太久了 */
+        fun impatient(client: OkHttpClient): OkHttpClient = client.newBuilder().connectTimeout(4, TimeUnit.SECONDS).build()
     }
 }
 
