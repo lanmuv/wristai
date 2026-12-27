@@ -27,8 +27,8 @@ object Notices {
             Intent(context, MainActivity::class.java).putExtra(MainActivity.SESSION, sessionId).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        // 手表的通知只显示几行，空行会把正文挤掉
-        val body = SpeechText.plain(text).trim().take(300).replace(Regex("\\s*\n\\s*"), "\n")
+        // 手表的通知只显示几行，空行会把正文挤掉；展开后「打开」在最下面，太长要滑很久
+        val body = SpeechText.plain(text).trim().take(100).replace(Regex("\\s*\n\\s*"), "\n")
         manager.notify(
             ID,
             Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_notify).setContentTitle(title.replace(Regex("\\s+"), " ")).setContentText(body.replace('\n', ' '))
