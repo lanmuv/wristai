@@ -68,7 +68,7 @@ class MainActivity : ComponentActivity() {
                         getSystemService(Vibrator::class.java)?.vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
                     }
                 }
-                if (s.voice.autoRead && msg.status == MsgStatus.DONE) app.voice.speak(msg.id, msg.content)
+                if (s.voice.autoRead && msg.sessionId == app.engine.sessionId.value && msg.status == MsgStatus.DONE) app.voice.speak(msg.id, msg.content)
             }
         }
     }

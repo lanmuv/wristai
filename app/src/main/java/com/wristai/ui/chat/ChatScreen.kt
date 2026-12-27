@@ -106,6 +106,7 @@ fun ChatScreen(active: Boolean) {
     // 流式内容每 0.1 秒变一次：整页只关心「哪条在生成」，具体内容只在那一条里读取，其余消息不跟着重组
     val liveState = engine.live.collectAsState()
     val liveId by remember { derivedStateOf { liveState.value?.messageId } }
+    val otherSession by remember(sid) { derivedStateOf { liveState.value?.sessionId?.takeIf { it != sid } } }
     val ask by engine.ask.collectAsState()
     val busy by engine.busy.collectAsState()
     val speaking by app.voice.speaking.collectAsState()
@@ -195,6 +196,13 @@ fun ChatScreen(active: Boolean) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item(key = "input") {
+                otherSession?.let { other ->
+                    Text(
+                        "另一个会话正在回答，点此返回",
+                        color = p.accent, fontSize = 11.sp, textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().clickable { engine.openSession(other) }.padding(vertical = 6.dp),
+                    )
+                }
                 InputBar(
                     busy = busy,
                     onMic = { Actions.voiceAsk(overlays, perms) },

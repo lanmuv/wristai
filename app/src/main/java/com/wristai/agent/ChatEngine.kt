@@ -160,7 +160,8 @@ class ChatEngine(private val app: WristApp) {
     }
 
     fun deleteUnstarred() = scope.launch {
-        stop()
+        val active = _live.value?.sessionId
+        if (active != null && db.sessions().get(active)?.starred == false && _live.value?.sessionId == active) stop()
         db.sessions().deleteUnstarred()
         for (sid in postJobs.keys.toList()) {
             if (db.sessions().get(sid) == null) postJobs.remove(sid)?.cancel()
