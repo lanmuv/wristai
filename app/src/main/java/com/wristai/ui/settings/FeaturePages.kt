@@ -44,7 +44,7 @@ fun SearchPage(overlays: Overlays) {
             ItemCard("搜索模式", se.mode.label) {
                 overlays.pick("搜索模式", SearchMode.entries.map { it to it.label }, se.mode, subtitle = {
                     when (it) {
-                        SearchMode.OFF -> "不联网"
+                        SearchMode.OFF -> "读网页、查天气有单独的开关"
                         SearchMode.AUTO -> "模型有原生搜索就用原生，否则用第三方"
                         SearchMode.NATIVE -> "只用模型自带的服务器搜索"
                         SearchMode.CLIENT -> "只用下面配置的第三方搜索"

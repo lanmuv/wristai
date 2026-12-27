@@ -68,7 +68,7 @@ fun SettingsScreen(active: Boolean) {
             item {
                 val p = s.provider
                 val sub = when {
-                    s.search.mode == SearchMode.OFF -> "关闭"
+                    s.search.mode == SearchMode.OFF -> "关闭搜索"
                     p != null && Caps.nativeSearch(p) && s.search.mode != SearchMode.CLIENT -> "${s.search.mode.label} · ${Caps.nativeSearchName(p)}"
                     SearchClient.configured(s) -> "${s.search.mode.label} · ${SearchClient.active(s)?.label}"
                     else -> "${s.search.mode.label} · 当前模型无原生搜索"

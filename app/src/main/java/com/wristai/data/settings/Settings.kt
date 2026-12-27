@@ -59,7 +59,7 @@ data class ProviderConfig(
 /** 联网搜索模式 */
 @Serializable
 enum class SearchMode(val label: String) {
-    OFF("关闭"),
+    OFF("关闭搜索"),
     AUTO("自动"),
     NATIVE("仅原生"),
     CLIENT("仅第三方"),
