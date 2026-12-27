@@ -60,9 +60,17 @@ class CacheStabilityTest {
         val m = MessageEntity(sessionId = 1, role = "assistant", content = "x",
             inputTokens = 1_100_000, outputTokens = 2100, cachedTokens = 990_000, contextTokens = 76_000, requests = 15)
         assertEquals("↑76k 缓存90% ↓2.1k", usageLine(m))
-        assertTrue(usageDetail(m).startsWith("15 次请求 · 累计输入 1.1M（缓存命中 990k）"))
+        assertTrue(usageDetail(m).startsWith("15 次请求 · 累计输入 1.1M（缓存命中 990k，90%）"))
         val head = usageDetail(m.copy(headTokens = 20_000, headCached = 19_840))
         assertTrue(head, head.contains("提问时已有的内容命中 99%"))
+        // 实测（2026-12-27）的一次搜索回答：总命中 61%，没命中的都是新搜到的内容
+        val search = m.copy(inputTokens = 36_382, cachedTokens = 22_272, contextTokens = 25_126, requests = 1, headTokens = 11_256, headCached = 11_008)
+        assertEquals("↑25k 缓存97% 新增14k ↓2.1k", usageLine(search))
+        assertTrue(usageDetail(search), usageDetail(search).contains("，61%）") && usageDetail(search).contains("这次新增的 14k"))
+        // 纯文本回答没有新增
+        assertEquals("↑25k 缓存98% ↓2.1k", usageLine(m.copy(inputTokens = 25_343, cachedTokens = 25_088, contextTokens = 25_343, requests = 1, headTokens = 25_343, headCached = 25_088)))
+        // 第二次请求把旧内容也丢了：没命中的比新增的多，要照实显示总命中率
+        assertEquals("↑26k 缓存30% ↓2.1k", usageLine(m.copy(inputTokens = 36_300, cachedTokens = 11_008, contextTokens = 25_500, requests = 2, headTokens = 11_256, headCached = 11_008)))
         // 旧消息没有新字段：退回累计输入
         assertEquals("↑1.1M ↓2.1k", usageLine(m.copy(cachedTokens = 0, contextTokens = 0, requests = 0)))
     }

@@ -205,20 +205,41 @@ internal fun tokens(n: Int): String = when {
 
 /**
  * 行内只显示最后一次请求的上下文占用（工具调用多轮时累计值会翻好几倍，看着像「上下文很大」），
- * 以及整条回答的缓存命中率；点一下显示累计用量。旧消息没有记录这些字段时退回显示累计输入。
+ * 以及缓存命中率；点一下显示累计用量。旧消息没有记录这些字段时退回显示累计输入。
+ *
+ * 搜到、读到的新内容第一次发送不可能命中，和旧内容混在一起算，每次搜索都像是缓存出了问题，
+ * 所以分开写：「缓存98% 新增14k」是提问时已有的内容命中 98%，另有 14k 是这次新加的。
  */
 internal fun usageLine(m: MessageEntity): String {
     val ctx = if (m.contextTokens > 0) m.contextTokens else m.inputTokens
-    val hit = if (m.inputTokens > 0 && m.cachedTokens > 0) " 缓存${m.cachedTokens * 100L / m.inputTokens}%" else ""
+    val added = addedTokens(m)
+    val hit = when {
+        added > 0 -> " 缓存${m.headCached * 100L / m.headTokens}% 新增${tokens(added)}"
+        m.inputTokens > 0 && m.cachedTokens > 0 -> " 缓存${m.cachedTokens * 100L / m.inputTokens}%"
+        else -> ""
+    }
     return "↑${tokens(ctx)}$hit ↓${tokens(m.outputTokens)}"
+}
+
+/**
+ * 提问之后新加的内容里没命中的量，没有就是 0。
+ * 没命中的比上下文实际增长的还多，说明旧内容也没命中：同样返回 0，照旧显示总命中率，不能把问题盖住。
+ */
+internal fun addedTokens(m: MessageEntity): Int {
+    if (m.headTokens <= 0 || m.headCached <= 0) return 0
+    val missed = (m.inputTokens - m.cachedTokens) - (m.headTokens - m.headCached)
+    val grown = m.contextTokens - m.headTokens
+    // 缓存按 128 个 token 一块对齐，每次请求末尾都会差一点
+    return if (missed > 0 && missed <= grown + 256 * m.requests) missed else 0
 }
 
 internal fun usageDetail(m: MessageEntity): String = buildString {
     if (m.requests > 1) append("${m.requests} 次请求 · ")
     append("累计输入 ${tokens(m.inputTokens)}")
-    if (m.cachedTokens > 0) append("（缓存命中 ${tokens(m.cachedTokens)}）")
+    if (m.cachedTokens > 0) append("（缓存命中 ${tokens(m.cachedTokens)}，${m.cachedTokens * 100L / m.inputTokens.coerceAtLeast(1)}%）")
     append(" · 输出 ${tokens(m.outputTokens)}")
     if (m.contextTokens > 0) append(" · 当前上下文 ${tokens(m.contextTokens)}")
-    // 总命中率低多半是这次搜到、读到的新内容多，和以前的对话有没有命中分开说
-    if (m.headTokens > 0) append("\n提问时已有的内容命中 ${(m.headCached * 100L / m.headTokens)}%，新搜到和读到的内容第一次发送，不会命中")
+    if (m.headTokens > 0) append("\n提问时已有的内容命中 ${(m.headCached * 100L / m.headTokens)}%")
+    val added = addedTokens(m)
+    if (added > 0) append("，这次新增的 ${tokens(added)} 是第一次发送，不会命中")
 }
