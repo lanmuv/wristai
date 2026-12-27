@@ -44,9 +44,9 @@ class PhoneTest {
     }
 
     @Test fun existingKeysNeverLeaveTheWatch() {
-        val s = base.copy(providers = base.providers.map { it.copy(apiKey = "sk-secret") }, search = base.search.copy(keys = mapOf("TAVILY" to "tv-secret")))
+        val s = base.copy(providers = base.providers.map { it.copy(apiKey = "sk-7f3kq9") }, search = base.search.copy(keys = mapOf("TAVILY" to "tv-7f3kq9")))
         val html = PhoneKeys.html(s)
-        assertFalse(html.contains("secret"))
+        assertFalse(html.contains("7f3kq9"))
         assertTrue(html.contains("name=\"p:deepseek\"") && html.contains("已填写"))
     }
 
