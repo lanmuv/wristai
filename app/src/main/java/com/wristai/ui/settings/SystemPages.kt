@@ -15,6 +15,7 @@ import androidx.room.withTransaction
 import com.wristai.BuildConfig
 import com.wristai.agent.js.QuickJs
 import com.wristai.agent.tools.DeviceTool
+import com.wristai.data.db.ExportRow
 import com.wristai.data.db.MessageEntity
 import com.wristai.data.db.MsgStatus
 import com.wristai.data.db.SessionEntity
@@ -201,12 +202,21 @@ internal data class SessionEntityDto(
 internal data class MessageDto(
     val role: String, val content: String, val reasoning: String, val createdAt: Long,
     val status: Int = MsgStatus.DONE, val sources: String = "",
+    val inputTokens: Int = 0, val outputTokens: Int = 0, val cachedTokens: Int = 0, val contextTokens: Int = 0,
+    val requests: Int = 0, val headTokens: Int = 0, val headCached: Int = 0,
 ) {
     fun restore(sid: Long) = MessageEntity(
         sessionId = sid, role = role, content = content, reasoning = reasoning, createdAt = createdAt,
         status = if (status == MsgStatus.STREAMING) MsgStatus.STOPPED else status, sources = sources,
+        inputTokens = inputTokens, outputTokens = outputTokens, cachedTokens = cachedTokens, contextTokens = contextTokens,
+        requests = requests, headTokens = headTokens, headCached = headCached,
     )
 }
+
+internal fun ExportRow.toDto() = MessageDto(
+    role, content, reasoning, createdAt, status, sources,
+    inputTokens, outputTokens, cachedTokens, contextTokens, requests, headTokens, headCached,
+)
 
 internal fun File.writeBackup(text: String) {
     val temp = File.createTempFile("backup-", ".tmp", parentFile)
@@ -279,7 +289,7 @@ fun BackupPage(overlays: Overlays) {
                             val index = rows.indexOfLast { it.id <= se.summarizedUpTo }
                             SessionExport(
                                 SessionEntityDto(se.title, se.starred, se.createdAt, se.summary, index),
-                                rows.map { MessageDto(it.role, it.content, it.reasoning, it.createdAt, it.status, it.sources) },
+                                rows.map { it.toDto() },
                             )
                         }
                     }

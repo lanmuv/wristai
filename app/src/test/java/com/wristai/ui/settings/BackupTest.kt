@@ -1,5 +1,7 @@
 package com.wristai.ui.settings
 
+import com.wristai.data.db.ExportRow
+import com.wristai.data.db.MessageEntity
 import com.wristai.data.db.MsgStatus
 import com.wristai.llm.Http
 import org.junit.Assert.assertEquals
@@ -16,7 +18,20 @@ class BackupTest {
             "messages":[{"role":"user","content":"q","reasoning":"","createdAt":1}]}"""
         val old = Http.json.decodeFromString(SessionExport.serializer(), json)
         assertNull(old.session.restoredBoundary(listOf(91L)))
-        assertEquals(MsgStatus.DONE, old.messages.single().restore(1).status)
+        val restored = old.messages.single().restore(1)
+        assertEquals(MsgStatus.DONE, restored.status)
+        assertEquals(List(7) { 0 }, usage(restored))
+    }
+
+    private fun usage(m: MessageEntity) = with(m) {
+        listOf(inputTokens, outputTokens, cachedTokens, contextTokens, requests, headTokens, headCached)
+    }
+
+    @Test fun usageSurvivesExportAndImport() {
+        val row = ExportRow(1, "assistant", "a", "r", 2, MsgStatus.DONE, "[]", 49000, 700, 41000, 28000, 3, 19000, 18800)
+        val json = Http.json.encodeToString(MessageDto.serializer(), row.toDto())
+        val restored = Http.json.decodeFromString(MessageDto.serializer(), json).restore(2)
+        assertEquals(listOf(49000, 700, 41000, 28000, 3, 19000, 18800), usage(restored))
     }
 
     @Test fun mapSummaryAndPreserveSourcesAndStatus() {
