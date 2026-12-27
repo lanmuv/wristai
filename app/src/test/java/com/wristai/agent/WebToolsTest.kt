@@ -55,6 +55,22 @@ class WebToolsTest {
         assertFalse(page("<p>${"正文".repeat(150)}</p><script>track()</script>").needsScript)
     }
 
+    @Test fun fallbackDistinguishesEmptyHtmlFromPartialText() {
+        val shell = FetchUrlTool.Local(ToolOutput("标题：应用\n图片列表"), true, 0)
+        for (out in listOf(shell.fallback(), shell.fallback("超时"))) {
+            assertTrue(out.isError)
+            assertTrue(out.summary.contains("未提取到正文"))
+            assertTrue(out.content.contains("图片列表"))
+        }
+        assertTrue(shell.fallback("超时").content.contains("超时"))
+        val partial = FetchUrlTool.Local(ToolOutput("短正文"), true, 3).fallback("超时")
+        assertFalse(partial.isError)
+        assertTrue(partial.content.contains("短正文"))
+        assertTrue(partial.content.contains("超时"))
+        val image = ToolOutput("图片")
+        assertEquals(image, FetchUrlTool.Local(image).fallback())
+    }
+
     /** 第一个引擎连上了但不返回：到时间就换下一个，而不是把整个工具的时间耗光 */
     @Test fun hangingEngineFallsThroughToNext() {
         val server = MockWebServer().apply { start() }
