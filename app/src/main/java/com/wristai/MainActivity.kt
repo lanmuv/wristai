@@ -57,10 +57,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pickFiles() {
+        fun missing() = WristApp.instance.engine.notify("手表上没有文件管理器，可以从手机传")
+        // 有些手表放了一个只会退出的空壳顶替文件管理器
+        val target = Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").resolveActivity(packageManager)
+        if (target?.packageName?.endsWith(".frameworkpackagestubs") == true) return missing()
         try {
             fileLauncher.launch("*/*")
         } catch (_: ActivityNotFoundException) {
-            WristApp.instance.engine.notify("手表上没有文件管理器，可以从手机传")
+            missing()
         }
     }
 
