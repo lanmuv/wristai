@@ -35,6 +35,7 @@ import com.wristai.ui.common.pick
 import com.wristai.ui.input.TextRequest
 import com.wristai.ui.input.input
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 internal val app get() = WristApp.instance
 
@@ -113,11 +114,11 @@ fun ProvidersPage(overlays: Overlays) {
                     "${templates[i].protocol.label}" + if (Caps.nativeSearch(templates[i])) " · 支持原生搜索" else ""
                 }) { i ->
                     val t = templates[i]
-                    val existing = app.settings.current.providers.map { it.id }.toSet()
-                    var id = t.id
+                    val id = UUID.randomUUID().toString()
+                    val names = app.settings.current.providers.map { it.name }.toSet()
+                    var name = t.name
                     var n = 2
-                    while (id in existing) id = "${t.id}-${n++}"
-                    val name = if (id == t.id) t.name else "${t.name} $n"
+                    while (name in names) name = "${t.name} ${n++}"
                     upd { st ->
                         val first = st.providers.isEmpty() || st.provider == null
                         st.copy(
@@ -239,15 +240,7 @@ fun ProviderEditPage(overlays: Overlays, id: String) {
         item {
             ActionButton("删除服务商", danger = true) {
                 overlays.confirm("删除「${p.name}」？", yes = "删除", danger = true) {
-                    upd { st ->
-                        val rest = st.providers.filter { it.id != id }
-                        if (st.providerId == id) {
-                            val next = rest.firstOrNull()
-                            st.copy(providers = rest, providerId = next?.id.orEmpty(), model = next?.models?.firstOrNull().orEmpty())
-                        } else {
-                            st.copy(providers = rest)
-                        }
-                    }
+                    upd { it.withoutProvider(id) }
                     overlays.pop()
                 }
             }

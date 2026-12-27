@@ -224,6 +224,18 @@ data class AppSettings(
         return s.copy(v = CURRENT_VERSION)
     }
 
+    fun withoutProvider(id: String): AppSettings {
+        val rest = providers.filter { it.id != id }
+        val next = rest.firstOrNull { it.enabled }
+        return copy(
+            providers = rest,
+            providerId = if (providerId == id) next?.id.orEmpty() else providerId,
+            model = if (providerId == id) next?.models?.firstOrNull().orEmpty() else model,
+            auxProviderId = if (auxProviderId == id) "" else auxProviderId,
+            auxModel = if (auxProviderId == id) "" else auxModel,
+        )
+    }
+
     fun auxTarget(): Pair<ProviderConfig, String>? {
         val aux = providers.firstOrNull { it.enabled && it.id == auxProviderId && it.apiKey.isNotBlank() }
         if (aux != null && auxModel.isNotBlank()) return aux to auxModel
