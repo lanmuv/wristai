@@ -85,9 +85,9 @@ s.len=len;return null;})()"""
         if (!s.agent.deepseekFetch) return emptyList()
         val all = buildList {
             s.deepseekKey.takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.DEEPSEEK to Reader("DeepSeek") { deepseekFetch(it, k) }) }
-            SearchClient.ownKey(s, SearchEngine.TAVILY).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.TAVILY to Reader("Tavily") { tavilyExtract(it, k) }) }
-            SearchClient.ownKey(s, SearchEngine.EXA).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.EXA to Reader("Exa") { exaContents(it, k) }) }
-            SearchClient.ownKey(s, SearchEngine.JINA).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.JINA to Reader("Jina") { jinaRead(it, k) }) }
+            SearchClient.readerKey(s, SearchEngine.TAVILY).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.TAVILY to Reader("Tavily") { tavilyExtract(it, k) }) }
+            SearchClient.readerKey(s, SearchEngine.EXA).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.EXA to Reader("Exa") { exaContents(it, k) }) }
+            SearchClient.readerKey(s, SearchEngine.JINA).takeIf { it.isNotBlank() }?.let { k -> add(SearchEngine.JINA to Reader("Jina") { jinaRead(it, k) }) }
         }
         return all.sortedBy { if (it.first == s.search.engine) 0 else 1 }.map { it.second }
     }

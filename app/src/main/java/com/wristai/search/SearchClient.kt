@@ -33,8 +33,17 @@ object SearchClient {
     /** 搜索引擎自己的 Key；DeepSeek 没单独填时用 DeepSeek 服务商的 Key */
     fun ownKey(s: AppSettings, e: SearchEngine = s.search.engine) = s.search.keys[e.name].orEmpty()
     fun keyOf(s: AppSettings, e: SearchEngine = s.search.engine) =
-        ownKey(s, e).ifBlank { if (e == SearchEngine.DEEPSEEK) s.deepseekKey else "" }
+        ownKey(s, e).ifBlank { if (e == SearchEngine.DEEPSEEK && official(s, e)) s.deepseekKey else "" }
     fun urlOf(s: AppSettings, e: SearchEngine = s.search.engine) = s.search.urls[e.name].orEmpty().ifBlank { e.defaultUrl }
+
+    private fun official(s: AppSettings, e: SearchEngine): Boolean {
+        val url = urlOf(s, e).toHttpUrlOrNull() ?: return false
+        val default = e.defaultUrl.toHttpUrlOrNull() ?: return false
+        return url.isHttps && url.host == default.host && url.port == default.port
+    }
+
+    /** 抓取只走官方接口，不能带上自建搜索的凭据。 */
+    internal fun readerKey(s: AppSettings, e: SearchEngine) = if (official(s, e)) ownKey(s, e) else ""
 
     /** 某个引擎是否已配置好（有 Key / 有地址） */
     fun ready(s: AppSettings, e: SearchEngine): Boolean =
