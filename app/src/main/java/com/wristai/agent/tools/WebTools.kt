@@ -141,30 +141,39 @@ s.len=len;return null;})()"""
                     null to read(resp, current.toString(), current.host)
                 }
             }
-            if (out != null) return if (out.needsScript) rendered(current, out) else out.output
+            if (out != null) return if (out.needsScript) rendered(current, out) else out.fallback()
             url = next ?: return ToolOutput("重定向地址无效", isError = true)
         }
         return ToolOutput("重定向次数过多", isError = true)
     }
 
     /** 本地抓取的结果。needsScript：看起来要运行网页脚本才有正文 */
-    private class Local(val output: ToolOutput, val needsScript: Boolean = false, /** 正文字数 */ val chars: Int = 0)
+    internal class Local(val output: ToolOutput, val needsScript: Boolean = false, /** HTML 正文字数 */ val chars: Int? = null) {
+        fun fallback(problem: String? = null): ToolOutput {
+            // 标题和图片链接可以保留，但不能当作正文。
+            val base = if (chars == 0) output.copy(
+                content = "未提取到网页正文。\n" + output.content,
+                summary = "未提取到正文", isError = true,
+            ) else output
+            if (problem == null) return base
+            return base.copy(content = base.content + "\n（网页内核读取失败：$problem）", summary = base.summary + " · 内核失败")
+        }
+    }
 
     /** 用网页内核打开再读一遍。没装内核、失败，或者读到的并不更多时，仍用原来的结果 */
     private suspend fun rendered(url: HttpUrl, local: Local): ToolOutput {
         val plain = local.output
-        if (!WebEngine.isReady()) return plain
+        if (!WebEngine.isReady()) return local.fallback()
         return try {
             val r = WebEngine.render(url.toString(), RENDER_JS, maxWaitMs = 8_000, timeoutMs = RENDER_MS)
             val final = r.url.toHttpUrlOrNull() ?: url
             val page = withContext(Dispatchers.Default) { parse(r.body.toByteArray(), final.toString(), "UTF-8") }
             // 原来是 HTTP 错误的，渲染后还很短多半仍是报错或验证页
-            val better = if (plain.isError) page.chars >= SHELL_CHARS else page.chars > local.chars
-            if (!better) plain else textOutput(page.text, final.toString(), final.host, " · 网页内核")
+            val better = if (plain.isError) page.chars >= SHELL_CHARS else page.chars > (local.chars ?: 0)
+            if (!better) local.fallback() else textOutput(page.text, final.toString(), final.host, " · 网页内核")
         } catch (e: LlmException) {
             android.util.Log.w("WristAI", "网页内核读取失败：${e.message}")
-            // 说清楚为什么只有这么点内容，免得模型把空壳当成网页全文
-            plain.copy(content = plain.content + "\n（这个网页要运行脚本才有完整内容，用网页内核打开时失败：${e.message}）", summary = plain.summary + " · 内核失败")
+            local.fallback(e.message ?: "未知错误")
         }
     }
 

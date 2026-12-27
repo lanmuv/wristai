@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.TimeText
 import com.wristai.WristApp
@@ -132,10 +133,9 @@ private fun rememberLinks(): UriHandler {
             override fun openUri(uri: String) {
                 if (!WebEngine.isReady()) return system.openUri(uri)
                 val app = WristApp.instance
-                app.engine.notify("正在打开网页…")
-                app.appScope.launch {
+                activity.lifecycleScope.launch {
                     try {
-                        WebEngine.browse(activity, uri)
+                        WebEngine.browse(activity, uri) { app.engine.notify("正在打开网页…") }
                     } catch (e: LlmException) {
                         app.engine.notify(e.message ?: "网页打不开")
                     }

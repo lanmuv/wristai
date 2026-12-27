@@ -71,6 +71,8 @@ data class MessageDetails(val reasoning: String, val steps: String, val sources:
 data class ExportRow(
     val id: Long, val role: String, val content: String, val reasoning: String, val createdAt: Long,
     val status: Int, val sources: String,
+    val inputTokens: Int, val outputTokens: Int, val cachedTokens: Int, val contextTokens: Int,
+    val requests: Int, val headTokens: Int, val headCached: Int,
 )
 data class MessageWeight(val id: Long, val chars: Int, val replayBytes: Int)
 data class UserExcerpt(val id: Long, val content: String)
@@ -121,7 +123,8 @@ interface MessageDao {
     @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE id = :id)")
     suspend fun exists(id: Long): Boolean
 
-    @Query("SELECT id, role, content, reasoning, createdAt, status, sources FROM messages WHERE sessionId = :sid ORDER BY id")
+    @Query("SELECT id, role, content, reasoning, createdAt, status, sources, inputTokens, outputTokens, " +
+        "cachedTokens, contextTokens, requests, headTokens, headCached FROM messages WHERE sessionId = :sid ORDER BY id")
     suspend fun exportRows(sid: Long): List<ExportRow>
 
     /** 把会话里 id <= upTo 的消息（不含生成中的）复制到另一个会话，顺序不变 */
