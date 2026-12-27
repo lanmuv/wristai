@@ -9,8 +9,19 @@ import com.wristai.llm.Source
 import kotlinx.serialization.builtins.ListSerializer
 import java.security.MessageDigest
 
-/** 原样回传的总量上限（字节）：实测约 5.5 字节一个 token，另外手表每次请求都要把它们重新上传一遍 */
-internal fun replayBudget(compressAt: Int): Int = (compressAt * 3L).coerceIn(96L * 1024, MAX_REPLAY_BYTES.toLong()).toInt()
+/** 原始消息大约多少字节一个 token（2026-12 实测 4.9） */
+internal const val REPLAY_BYTES_PER_TOKEN = 5
+
+/**
+ * 原样回传的总量上限（字节）。带搜索的回答一条就有约 100 KB，丢掉旧的会让后面整段缓存作废，
+ * 所以比压缩的触发点稍高：正常情况总是先压缩，只有关掉压缩或压缩失败时才丢。
+ * 手表每次请求都要把它们重新上传一遍，再大就太慢了。
+ */
+internal fun replayBudget(compressAt: Int): Int =
+    (compressAt * 6L).coerceIn(96L * 1024, MAX_REPLAY_TOTAL.toLong()).toInt()
+internal const val MAX_REPLAY_TOTAL = 1024 * 1024
+
+/** 单条回答的上限：一行数据太大，数据库读不出来 */
 internal const val MAX_REPLAY_BYTES = 384 * 1024
 
 /**

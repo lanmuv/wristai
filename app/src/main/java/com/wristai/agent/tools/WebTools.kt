@@ -140,28 +140,30 @@ s.len=len;return null;})()"""
                     null to read(resp, current.toString(), current.host)
                 }
             }
-            if (out != null) return if (out.needsScript) rendered(current, out.output) else out.output
+            if (out != null) return if (out.needsScript) rendered(current, out) else out.output
             url = next ?: return ToolOutput("重定向地址无效", isError = true)
         }
         return ToolOutput("重定向次数过多", isError = true)
     }
 
     /** 本地抓取的结果。needsScript：看起来要运行网页脚本才有正文 */
-    private class Local(val output: ToolOutput, val needsScript: Boolean = false)
+    private class Local(val output: ToolOutput, val needsScript: Boolean = false, /** 正文字数 */ val chars: Int = 0)
 
-    /** 用网页内核打开再读一遍。没装内核、失败，或者读到的并不更多时，仍用原来的结果 [plain] */
-    private suspend fun rendered(url: HttpUrl, plain: ToolOutput): ToolOutput {
+    /** 用网页内核打开再读一遍。没装内核、失败，或者读到的并不更多时，仍用原来的结果 */
+    private suspend fun rendered(url: HttpUrl, local: Local): ToolOutput {
+        val plain = local.output
         if (!WebEngine.isReady()) return plain
         return try {
             val r = WebEngine.render(url.toString(), RENDER_JS, maxWaitMs = 8_000, timeoutMs = RENDER_MS)
             val final = r.url.toHttpUrlOrNull() ?: url
             val page = withContext(Dispatchers.Default) { parse(r.body.toByteArray(), final.toString(), "UTF-8") }
             // 原来是 HTTP 错误的，渲染后还很短多半仍是报错或验证页
-            val better = if (plain.isError) page.chars >= SHELL_CHARS else page.text.length > plain.content.length
+            val better = if (plain.isError) page.chars >= SHELL_CHARS else page.chars > local.chars
             if (!better) plain else textOutput(page.text, final.toString(), final.host, " · 网页内核")
         } catch (e: LlmException) {
             android.util.Log.w("WristAI", "网页内核读取失败：${e.message}")
-            plain
+            // 说清楚为什么只有这么点内容，免得模型把空壳当成网页全文
+            plain.copy(content = plain.content + "\n（这个网页要运行脚本才有完整内容，用网页内核打开时失败：${e.message}）", summary = plain.summary + " · 内核失败")
         }
     }
 
@@ -184,7 +186,7 @@ s.len=len;return null;})()"""
         val charset = body.contentType()?.charset()
         if (type.contains("html") || type.isEmpty()) {
             val page = parse(bytes, url, charset?.name())
-            return Local(textOutput(page.text, url, host), page.needsScript)
+            return Local(textOutput(page.text, url, host), page.needsScript, page.chars)
         }
         return Local(textOutput(bytes.toString(charset ?: Charsets.UTF_8), url, host))
     }

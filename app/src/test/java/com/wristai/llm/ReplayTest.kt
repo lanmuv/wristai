@@ -33,6 +33,16 @@ class ReplayTest {
         assertEquals(round2, after[3]["content"])
     }
 
+    /** 不进上下文的字段不回传；没有 encrypted_content 的结果（别的格式）原样保留 */
+    @Test fun replayDropsOnlyUnusedSearchFields() {
+        val raw = arr("""[{"type":"web_search_tool_result","tool_use_id":"s","content":[
+            {"type":"web_search_result","title":"T","url":"https://a.com","encrypted_content":"E","page_age":"1 天前","snippet":"摘","site_name":"站","site_icon":"i"},
+            {"type":"web_search_result","title":"T","url":"https://b.com","snippet":"摘"}]}]""")
+        val items = (AnthropicAdapter.replayMessages(emptyList(), raw, "")!!.objects().single().arr("content")!!.objects().single())["content"] as JsonArray
+        assertEquals(setOf("type", "title", "url", "encrypted_content", "page_age"), items.objects()[0].keys)
+        assertEquals(setOf("type", "title", "url", "snippet"), items.objects()[1].keys)
+    }
+
     @Test fun withoutReplayFallsBackToText() {
         assertEquals("后备", messages(LlmRequest(ds, "m", "", listOf(q, HistMsg("assistant", "后备"), q)))[1].str("content"))
     }

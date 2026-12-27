@@ -81,7 +81,7 @@ fun SettingsScreen(active: Boolean) {
                 ItemCard("Agent 功能", "已开启 $on 项", icon = WIcons.Bolt) { overlays.push { AgentPage(overlays) } }
             }
             item {
-                ItemCard("网页内核", if (engineReady) "已安装，可打开链接" else "未安装", icon = WIcons.Globe) { overlays.push { WebEnginePage(overlays) } }
+                ItemCard("网页内核", if (engineReady) "腕上浏览器 · 可打开链接" else "未安装", icon = WIcons.Globe) { overlays.push { WebEnginePage(overlays) } }
             }
             item {
                 ItemCard("长期记忆", "${memCount.size} 条", icon = WIcons.Brain) { overlays.push { MemoryPage(overlays) } }

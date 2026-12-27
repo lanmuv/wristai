@@ -53,6 +53,7 @@ fun WebEnginePage(overlays: Overlays) {
     val scope = rememberCoroutineScope()
     var attempt by remember { mutableIntStateOf(0) }
     var version by remember { mutableStateOf(WebEngine.installedVersion()) }
+    var name by remember { mutableStateOf(WebEngine.installedName()) }
     var release by remember { mutableStateOf<EngineInstaller.Release?>(null) }
     var file by remember { mutableStateOf<File?>(null) }
     var percent by remember { mutableIntStateOf(-1) }
@@ -72,6 +73,7 @@ fun WebEnginePage(overlays: Overlays) {
     // 从系统安装或卸载页面回来
     LifecycleResumeEffect(Unit) {
         version = WebEngine.installedVersion()
+        name = WebEngine.installedName()
         val r = release
         if (file != null && r != null && (version ?: 0) >= r.versionCode) {
             EngineInstaller.clear(activity)
@@ -91,6 +93,12 @@ fun WebEnginePage(overlays: Overlays) {
         error = ""
         runCatching { needPermission = !Updater.install(activity, apk) }
             .onFailure { error = "手表系统不让应用安装别的应用，请用手机下载安装包" }
+    }
+
+    fun openBrowser() {
+        error = ""
+        runCatching { activity.startActivity(activity.packageManager.getLaunchIntentForPackage(WebEngine.PACKAGE)!!) }
+            .onFailure { error = "打不开腕上浏览器" }
     }
 
     fun download(r: EngineInstaller.Release) {
@@ -113,16 +121,21 @@ fun WebEnginePage(overlays: Overlays) {
         val installed = version
         val latest = release
         val apk = file
-        if (installed == null) {
+        val conflict = installed == null && name != null
+        if (conflict) {
+            item { Hint("手表上已经有一个「腕上浏览器」，但签名和正式版不同，不能用。先卸载它，再回来安装。") }
+        } else if (installed == null) {
             item { Hint("手表系统没有网页组件。装上「腕上浏览器」后，可以点开回答里的链接，读取网页工具也能读需要运行脚本的网页。\n不装也不影响其他功能。") }
         } else {
-            item { Hint("已安装，不用时不占内存。回答里的链接点一下就能打开。") }
+            item { Hint("已安装 ${name.orEmpty()}，不用时不占内存。回答里的链接点一下就能打开；四角的按钮点不到时，点网页上方的标题，选「完整显示四个角」。") }
+            item { ItemCard("打开腕上浏览器", "自己输入网址、搜索和看收藏") { openBrowser() } }
         }
         if (error.isNotEmpty()) item { Hint("⚠ $error") }
         when {
             latest == null && error.isEmpty() -> item { Hint("正在检查版本…") }
             latest == null -> item { ActionButton("重试") { attempt++ } }
-            installed != null && latest.versionCode <= installed -> item { Hint("已是最新版 ${latest.versionName}") }
+            conflict -> Unit
+            installed != null && latest.versionCode <= installed -> item { Hint("已是最新版 ${name.orEmpty()}") }
             else -> {
                 item { Hint("${if (installed == null) "版本" else "新版本"} ${latest.versionName} · 下载 ${latest.size / 1024 / 1024} MB，安装后约 260 MB\n建议连 Wi-Fi 下载") }
                 item {
@@ -142,7 +155,7 @@ fun WebEnginePage(overlays: Overlays) {
                 }
             }
         }
-        if (installed != null) {
+        if (installed != null || conflict) {
             item {
                 ItemCard("卸载", "可以腾出两百多兆空间", titleColor = WColors.error) {
                     overlays.confirm("腕上阅读也用这个内核，卸载后它的网页功能也会停用。继续？", yes = "卸载", danger = true) {

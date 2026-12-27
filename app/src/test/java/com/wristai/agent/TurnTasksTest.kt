@@ -3,6 +3,8 @@ package com.wristai.agent
 import com.wristai.data.db.MessageEntity
 import com.wristai.data.settings.SearchMode
 import com.wristai.llm.LlmException
+import com.wristai.llm.ToolResult
+import com.wristai.llm.TurnItem
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
@@ -93,10 +95,27 @@ class TurnTasksTest {
         assertEquals(4, compressionEnd(messages, 10))
         assertEquals(0, compressionEnd(messages.take(11), 10))
         assertEquals(0, compressionEnd(emptyList(), 10))
+        // 搜索结果很大时，留下的几条也要压到一半以下，不然下一轮又要压缩
+        val big = messages.take(9)
+        assertEquals(0, compressionEnd(big, 10))
+        val cut = compressionEnd(big, 10, room = 30) { 10 }
+        assertEquals("user", big[cut].role)
+        assertTrue(big.size - cut <= 3)
+        // 至少留最近一问一答
+        assertTrue(compressionEnd(big, 10, room = 1) { 10 } <= big.size - 2)
         for (n in 1..14) {
             val cut = compressionEnd(messages.take(n), 4)
             assertEquals("user", messages[cut].role)
             assertTrue(n - cut >= minOf(4, n))
         }
+    }
+
+    /** 最后一轮不去掉工具定义（那会让整段缓存作废），只在最后一个结果后面附提示 */
+    @Test fun finalRoundNoteGoesAfterLastResult() {
+        val turn = mutableListOf<TurnItem>(TurnItem.ToolResults(listOf(ToolResult("a", "t", "一"), ToolResult("b", "t", "二"))))
+        assertTrue(noteFinalRound(turn))
+        assertEquals(listOf("一", "二\n\n" + Prompts.FINAL_ROUND), (turn.single() as TurnItem.ToolResults).results.map { it.content })
+        assertFalse(noteFinalRound(mutableListOf()))
+        assertFalse(noteFinalRound(mutableListOf(TurnItem.Assistant(kotlinx.serialization.json.JsonArray(emptyList())))))
     }
 }

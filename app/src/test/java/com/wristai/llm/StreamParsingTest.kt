@@ -42,6 +42,41 @@ class StreamParsingTest {
 
     private fun run(req: LlmRequest): List<LlmEvent> = runBlocking { LlmClient.stream(req).toList() }
 
+    /** 2026-12 实测的一条带搜索的追问：输入是两遍之和 47927，真正的上下文是 27936，以前的对话命中 19840 / 19991 */
+    @Test
+    fun serverSearchContextIsNotTheSumOfPasses() {
+        server.enqueue(
+            sse(
+                """data: {"type":"message_start","message":{"usage":{"input_tokens":151,"cache_read_input_tokens":19840}}}""",
+                """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"好"}}""",
+                """data: {"type":"content_block_stop","index":0}""",
+                """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":7863,"cache_read_input_tokens":40064,"output_tokens":659}}""",
+                """data: {"type":"message_stop"}""",
+            ),
+        )
+        val u = run(LlmRequest(provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC), "m", "", listOf(HistMsg("user", "hi"))))
+            .filterIsInstance<LlmEvent.Usage>().single()
+        assertEquals(LlmEvent.Usage(47927, 659, 40064, context = 27703, head = 19991, headCached = 19840), u)
+    }
+
+    /** 达到长度上限会抛异常，但用量要先交出来 */
+    @Test
+    fun truncatedAnswerStillReportsUsage() {
+        server.enqueue(
+            sse(
+                """data: {"type":"message_start","message":{"usage":{"input_tokens":100}}}""",
+                """data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"input_tokens":100,"output_tokens":9}}""",
+                """data: {"type":"message_stop"}""",
+            ),
+        )
+        val seen = mutableListOf<LlmEvent>()
+        val error = runCatching {
+            runBlocking { LlmClient.stream(LlmRequest(provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC), "m", "", listOf(HistMsg("user", "hi")))).collect { seen += it } }
+        }.exceptionOrNull()
+        assertTrue((error as LlmException).truncated)
+        assertEquals(LlmEvent.Usage(100, 9), seen.filterIsInstance<LlmEvent.Usage>().single())
+    }
+
     /** 服务端搜索后，最终 message_delta 的累计用量（含搜索结果、缓存命中）大于 message_start 时以它为准 */
     @Test
     fun anthropicUsageTakesFinalCumulativeDelta() {
@@ -56,7 +91,8 @@ class StreamParsingTest {
             ),
         )
         val events = run(LlmRequest(provider(Vendor.DEEPSEEK, Protocol.ANTHROPIC), "m", "", listOf(HistMsg("user", "hi"))))
-        assertEquals(LlmEvent.Usage(5000, 80, 2000), events.filterIsInstance<LlmEvent.Usage>().single())
+        // 上下文只算最后一遍：没命中的 3000 都是新内容，提问时的 50 一个都没命中
+        assertEquals(LlmEvent.Usage(5000, 80, 2000, context = 3000, head = 50, headCached = 0), events.filterIsInstance<LlmEvent.Usage>().single())
     }
 
     @Test
@@ -170,7 +206,7 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}""",
         assertEquals("今天杭州晴，最高 18 度", srcs[2].cited)
         assertEquals("[1] 杭州天气预报\nhttps://t.com/hz\n晴", done.getValue("s1").result)
         assertEquals("今日杭州\nhttps://www.sina.cn/a", done.getValue("s2").result)
-        assertEquals(LlmEvent.Usage(10112, 522, 3840), events.filterIsInstance<LlmEvent.Usage>().single())
+        assertEquals(LlmEvent.Usage(10112, 522, 3840, context = 6272, head = 900, headCached = 0), events.filterIsInstance<LlmEvent.Usage>().single())
 
         // 回传：DeepSeek 新联网块原样带上
         val raw = (events.last() as LlmEvent.Completed).raw as JsonArray

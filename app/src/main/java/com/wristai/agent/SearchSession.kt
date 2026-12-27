@@ -74,6 +74,8 @@ internal class SearchSession(
                     retry("已切换到 DeepSeek 兼容搜索")
                     continue
                 }
+                // 模型名写错之类的，换什么方式重发都没用
+                if (e.httpCode == 400 && "model" in message && "exist" in message) throw e
                 if (e.httpCode == 400 && history.any { it.replay != null }) {
                     // 签名过期、密钥轮换等情况下仍有完整的纯文本后备。
                     history = history.map { it.copy(replay = null) }
@@ -86,6 +88,8 @@ internal class SearchSession(
             }
             access = SearchAccess(native = false, client = true)
             failedOver = true
+            // 去掉原始消息之后仍然失败，说明问题出在联网上，存着的原始消息没有坏
+            replayRejected = false
             history = history.map { it.copy(replay = null) }
             retry("DeepSeek 原生联网不可用，改用客户端搜索")
         }

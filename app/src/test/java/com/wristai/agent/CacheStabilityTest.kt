@@ -44,9 +44,10 @@ class CacheStabilityTest {
         assertEquals(3, replayDrop(listOf(90, 90, 90, 90), 300)) // 一次丢到一半以下，之后好几轮都不用再丢
         assertEquals(1, replayDrop(listOf(90, 400), 300))
         assertEquals(0, replayDrop(listOf(400), 300))
-        assertEquals(384_000, replayBudget(128_000))
-        assertEquals(MAX_REPLAY_BYTES, replayBudget(900_000))
-        assertEquals(96 * 1024, replayBudget(32_000))
+        assertEquals(MAX_REPLAY_TOTAL, replayBudget(900_000))
+        assertEquals(96 * 1024, replayBudget(10_000))
+        // 压缩要先于丢弃触发，否则一段对话里会先后作废两次
+        for (at in listOf(32_000, 64_000, 128_000)) assertTrue(replayBudget(at) > at * REPLAY_BYTES_PER_TOKEN)
     }
 
     @Test fun sentAtIsStablePerMessage() {
@@ -60,6 +61,8 @@ class CacheStabilityTest {
             inputTokens = 1_100_000, outputTokens = 2100, cachedTokens = 990_000, contextTokens = 76_000, requests = 15)
         assertEquals("↑76k 缓存90% ↓2.1k", usageLine(m))
         assertTrue(usageDetail(m).startsWith("15 次请求 · 累计输入 1.1M（缓存命中 990k）"))
+        val head = usageDetail(m.copy(headTokens = 20_000, headCached = 19_840))
+        assertTrue(head, head.contains("提问时已有的内容命中 99%"))
         // 旧消息没有新字段：退回累计输入
         assertEquals("↑1.1M ↓2.1k", usageLine(m.copy(cachedTokens = 0, contextTokens = 0, requests = 0)))
     }

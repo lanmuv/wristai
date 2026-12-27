@@ -72,8 +72,11 @@ object EngineInstaller {
     /** 没下完的部分按校验值命名，换了版本不会接错 */
     private fun part(ctx: Context, r: Release) = File(dir(ctx), r.file.sha256.take(16) + ".part")
 
-    /** 以前下载好、还没安装的包 */
-    fun downloaded(ctx: Context, r: Release): File? = File(dir(ctx), r.file.apk).takeIf { it.length() == r.size }
+    /** 以前下载好、还没安装的包。重新核对一遍，坏了就删掉重下 */
+    suspend fun downloaded(ctx: Context, r: Release): File? = withContext(Dispatchers.IO) {
+        val file = File(dir(ctx), r.file.apk)
+        if (!file.exists()) null else file.takeIf { it.length() == r.size && verify(ctx, it, r) == null } ?: null.also { file.delete() }
+    }
 
     fun hasPart(ctx: Context, r: Release) = part(ctx, r).length() > 0
 

@@ -86,4 +86,29 @@ class SearchSessionTest {
             run(SearchSession(s, deepseek, history), s) { _, _ -> throw LlmException("HTTP 401（API Key 无效或无权限）", httpCode = 401) }
         }
     }
+
+    private val withReplay = listOf(HistMsg("assistant", "明文", replay = kotlinx.serialization.json.JsonArray(emptyList())))
+
+    /** 模型名写错，换什么方式重发都没用 */
+    @Test fun wrongModelIsNotRetried() {
+        val s = settings("deepseek-flash")
+        val session = SearchSession(s, deepseek, withReplay)
+        var sent = 0
+        assertThrows(LlmException::class.java) { run(session, s) { _, _ -> sent++; throw LlmException("HTTP 400：Model Not Exist", httpCode = 400) } }
+        assertEquals(1, sent)
+        assertFalse(session.replayRejected)
+    }
+
+    /** 去掉原始消息就好了，才说明它们坏了；换成客户端搜索才好的，存着的原始消息要留下 */
+    @Test fun replayIsOnlyBlamedWhenDroppingItHelps() {
+        val s = settings("deepseek-flash")
+        val bad = LlmException("HTTP 400：invalid request", httpCode = 400)
+        val fixed = SearchSession(s, deepseek, withReplay)
+        run(fixed, s) { n, _ -> if (n == 1) throw bad else ok }
+        assertTrue(fixed.replayRejected)
+        val other = SearchSession(s, deepseek, withReplay)
+        run(other, s) { n, _ -> if (n <= 2) throw bad else ok }
+        assertTrue(other.failedOver)
+        assertFalse(other.replayRejected)
+    }
 }

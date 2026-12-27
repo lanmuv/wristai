@@ -3,6 +3,7 @@ package com.wristai.agent
 import com.wristai.data.db.MessageEntity
 import com.wristai.data.settings.SearchMode
 import com.wristai.llm.LlmException
+import com.wristai.llm.TurnItem
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -71,11 +72,18 @@ internal class TurnTasks(
 }
 
 /** 至少保留 keep 条；切在用户问题之前，避免把对应回答留在历史开头又被丢掉。 */
-internal fun compressionEnd(messages: List<MessageEntity>, keep: Int): Int {
-    for (i in messages.size - keep.coerceAtLeast(2) downTo 1) {
-        if (messages[i].role == "user") return i
+internal fun compressionEnd(
+    messages: List<MessageEntity>, keep: Int, room: Int = Int.MAX_VALUE, tokens: (MessageEntity) -> Int = { 0 },
+): Int {
+    var end = (messages.size - keep.coerceAtLeast(2) downTo 1).firstOrNull { messages[it].role == "user" } ?: 0
+    // 留下的仍超过 [room] 个 token 就再少留几条，否则下一轮又要压缩，每轮都从头计费。至少留最近一问一答
+    var left = messages.drop(end).sumOf { tokens(it).toLong() }
+    while (left > room) {
+        val next = (end + 1..messages.size - 2).firstOrNull { messages[it].role == "user" } ?: break
+        left -= messages.subList(end, next).sumOf { tokens(it).toLong() }
+        end = next
     }
-    return 0
+    return end
 }
 
 /** 历史超过条数上限时，每次整块丢掉的条数上限（而不是每轮丢一条，那样每轮都整段缓存失效） */
@@ -97,6 +105,14 @@ internal fun searchAccess(mode: SearchMode, nativeAvailable: Boolean, clientAvai
     native = nativeAvailable && (mode == SearchMode.AUTO || mode == SearchMode.NATIVE),
     client = clientAvailable && (mode == SearchMode.CLIENT || (mode == SearchMode.AUTO && !nativeAvailable)),
 )
+
+/** 工具轮数用完：在最后一个工具结果后面附上提示。前面没有工具结果可附时返回 false */
+internal fun noteFinalRound(turn: MutableList<TurnItem>): Boolean {
+    val item = turn.lastOrNull() as? TurnItem.ToolResults ?: return false
+    val r = item.results.lastOrNull() ?: return false
+    turn[turn.lastIndex] = TurnItem.ToolResults(item.results.dropLast(1) + r.copy(content = r.content + "\n\n" + Prompts.FINAL_ROUND))
+    return true
+}
 
 /** 轮数包含服务端 pause_turn。最后一次请求不再授权任何工具。 */
 internal class ToolRounds(maxRounds: Int) {

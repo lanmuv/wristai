@@ -88,7 +88,8 @@ fun AssistantMessage(
                 val tools = StoredTools.decode(row.steps, row.sources)
                 // 展示只要预览，不在组合树里保留工具全文和签名。
                 row.reasoning to StoredTools(
-                    tools.steps.map { it.copy(result = "") },
+                    // 生成时进程被杀，停在半路的步骤
+                    tools.steps.map { it.copy(result = "", detail = if (it.detail == "进行中…") "已中断" else it.detail) },
                     tools.sources.map { it.copy(snippet = "", cited = "") },
                 )
             }
@@ -197,7 +198,7 @@ internal fun tokens(n: Int): String = when {
  */
 internal fun usageLine(m: MessageEntity): String {
     val ctx = if (m.contextTokens > 0) m.contextTokens else m.inputTokens
-    val hit = if (m.inputTokens > 0 && m.cachedTokens > 0) " 缓存${m.cachedTokens * 100 / m.inputTokens}%" else ""
+    val hit = if (m.inputTokens > 0 && m.cachedTokens > 0) " 缓存${m.cachedTokens * 100L / m.inputTokens}%" else ""
     return "↑${tokens(ctx)}$hit ↓${tokens(m.outputTokens)}"
 }
 
@@ -206,5 +207,7 @@ internal fun usageDetail(m: MessageEntity): String = buildString {
     append("累计输入 ${tokens(m.inputTokens)}")
     if (m.cachedTokens > 0) append("（缓存命中 ${tokens(m.cachedTokens)}）")
     append(" · 输出 ${tokens(m.outputTokens)}")
-    if (m.contextTokens > 0) append(" · 最后一次上下文 ${tokens(m.contextTokens)}")
+    if (m.contextTokens > 0) append(" · 当前上下文 ${tokens(m.contextTokens)}")
+    // 总命中率低多半是这次搜到、读到的新内容多，和以前的对话有没有命中分开说
+    if (m.headTokens > 0) append("\n提问时已有的内容命中 ${(m.headCached * 100L / m.headTokens)}%，新搜到和读到的内容第一次发送，不会命中")
 }

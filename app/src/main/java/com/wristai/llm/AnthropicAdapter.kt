@@ -163,7 +163,7 @@ object AnthropicAdapter : ProtocolAdapter {
         val items = turn + TurnItem.Assistant(last)
         val blocks = items.filterIsInstance<TurnItem.Assistant>().flatMap { (it.raw as? JsonArray)?.objects().orEmpty() }
         if (blocks.isEmpty()) return null
-        if (blocks.none { it.str("kind") != null }) return JsonArray(items.map { turnMessage(it) })
+        if (blocks.none { it.str("kind") != null }) return JsonArray(items.map { turnMessage(slim(it)) })
         val uses = blocks.filter { it.str("type") == "server_tool_use" }.associateBy { it.str("id") }
         val pairs = blocks.filter {
             it.str("type") == "web_fetch_tool_result" && !it.str("signature").isNullOrBlank() && it.obj("content")?.str("type") == "web_fetch_result"
@@ -172,6 +172,22 @@ object AnthropicAdapter : ProtocolAdapter {
         val text = buildJsonObject { put("type", "text"); put("text", fallback) }
         return JsonArray(listOf(turnMessage(TurnItem.Assistant(JsonArray(pairs + text)))))
     }
+
+    /**
+     * 搜索结果里只有标题、网址、日期和 encrypted_content 会进上下文。实测（2026-12）去掉其余几项，
+     * token 数和缓存命中都不变，能少传一成。
+     */
+    private fun slim(item: TurnItem): TurnItem {
+        val blocks = (item as? TurnItem.Assistant)?.raw as? JsonArray ?: return item
+        return TurnItem.Assistant(JsonArray(blocks.map { b ->
+            val results = (b as? JsonObject)?.takeIf { it.str("type") == "web_search_tool_result" }?.get("content") as? JsonArray
+            if (results == null) b else JsonObject(b + ("content" to JsonArray(results.map { r ->
+                if (r is JsonObject && r["encrypted_content"] != null) JsonObject(r - UNUSED_RESULT_FIELDS) else r
+            })))
+        }))
+    }
+
+    private val UNUSED_RESULT_FIELDS = setOf("snippet", "site_name", "site_icon")
 
     /**
      * DeepSeek 新联网工具（deepseek_web_search / deepseek_read_url）只在没有客户端工具时用。
@@ -248,6 +264,9 @@ object AnthropicAdapter : ProtocolAdapter {
         private var inputTokens = 0
         private var outputTokens = 0
         private var cachedTokens = 0
+        private var headTokens = 0
+        private var headCached = 0
+        private var usageSent = false
         private var stop = "end_turn"
         private var searchErrors = 0
         private var searchSucceeded = false
@@ -257,7 +276,11 @@ object AnthropicAdapter : ProtocolAdapter {
             val out = mutableListOf<LlmEvent>()
             when (o.str("type") ?: ev.event) {
                 "message_stop" -> terminal = true
-                "message_start" -> o.obj("message")?.obj("usage")?.let(::takeUsage)
+                "message_start" -> o.obj("message")?.obj("usage")?.let {
+                    takeUsage(it)
+                    headTokens = inputTokens
+                    headCached = cachedTokens
+                }
                 "content_block_start" -> {
                     val idx = o.int("index") ?: return out
                     val cb = o.obj("content_block") ?: return out
@@ -357,7 +380,12 @@ object AnthropicAdapter : ProtocolAdapter {
                 }
                 "message_delta" -> {
                     o.obj("delta")?.str("stop_reason")?.let { stop = it }
-                    o.obj("usage")?.let(::takeUsage)
+                    // 现在就交出去：达到长度上限时 finish 会抛出异常，用量不能跟着丢
+                    o.obj("usage")?.let {
+                        takeUsage(it)
+                        out += usage()
+                        usageSent = true
+                    }
                 }
                 // 过载、限流、内部错误是暂时的：还没输出内容时可以自动重试
                 "error" -> throw LlmException(
@@ -377,6 +405,13 @@ object AnthropicAdapter : ProtocolAdapter {
             inputTokens = maxOf(inputTokens, input)
             u.int("cache_read_input_tokens")?.let { cachedTokens = maxOf(cachedTokens, it) }
             u.int("output_tokens")?.let { outputTokens = maxOf(outputTokens, it) }
+        }
+
+        private fun usage(): LlmEvent.Usage {
+            if (headTokens !in 1 until inputTokens) return LlmEvent.Usage(inputTokens, outputTokens, cachedTokens)
+            // 搜索时每一遍都从头读：没命中的都是新内容，加上开头命中的就是最后的上下文；不会超过后面几遍之和
+            val context = minOf(inputTokens - headTokens, headCached + inputTokens - cachedTokens)
+            return LlmEvent.Usage(inputTokens, outputTokens, cachedTokens, context, headTokens, headCached)
         }
 
         private fun serverInput(b: Block) = if (b.acc.isNotBlank()) parseArgs(b.acc.toString())
@@ -416,7 +451,7 @@ object AnthropicAdapter : ProtocolAdapter {
             checkFinish(stop, calls.isNotEmpty())
             val out = mutableListOf<LlmEvent>()
             out += calls
-            if (inputTokens > 0 || outputTokens > 0) out += LlmEvent.Usage(inputTokens, outputTokens, cachedTokens)
+            if (!usageSent && (inputTokens > 0 || outputTokens > 0)) out += usage()
             out += LlmEvent.Completed(
                 rawContent(), if (calls.isNotEmpty()) "tool_use" else stop,
                 searchFailed = searchErrors > 0 && !searchSucceeded,

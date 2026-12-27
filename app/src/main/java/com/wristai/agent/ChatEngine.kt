@@ -224,6 +224,10 @@ class ChatEngine(private val app: WristApp) {
     }
 
     fun deleteMessage(id: Long) = scope.launch {
+        if (_busy.value && db.messages().get(id)?.sessionId == _live.value?.sessionId) {
+            notify("正在回答，先点停止再删除")
+            return@launch
+        }
         db.withTransaction {
             val m = db.messages().get(id) ?: return@withTransaction
             db.sessions().invalidateSummary(m.sessionId, id)
@@ -331,16 +335,19 @@ class ChatEngine(private val app: WristApp) {
             val search = SearchSession(s, provider, history)
             val turn = mutableListOf<TurnItem>()
             val rounds = ToolRounds(s.agent.maxToolRounds)
+            // 只附一句提示，模型还是要用工具：去掉工具再问一次
+            var strip = false
             // Claude 的思考块和 system、tools、之前的消息绑定，改了就返回 400：最后一轮保持原样，用 tool_choice 禁用工具
             val frozenPrefix = provider.vendor == Vendor.ANTHROPIC && provider.protocol == Protocol.ANTHROPIC
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val last = rounds.finalRequest
+                // 工具定义排在最前面，去掉就整段缓存作废，所以先保留工具、只在最后的结果后面附一句提示
+                if (last && !frozenPrefix && !strip) strip = !noteFinalRound(turn)
                 val rollback = acc.checkpoint()
                 val calls = mutableListOf<LlmEvent.ToolCall>()
                 val result = search.request(
                     make = {
-                        val strip = last && !frozenPrefix
                         val tools = if (strip) emptyList() else search.tools()
                         val name = if (strip) null else search.label(tools)
                         val system = Prompts.system(s, session.summary, tools, name) +
@@ -361,6 +368,11 @@ class ChatEngine(private val app: WristApp) {
                         streamWithRetry(req, acc, calls)
                     },
                 )
+                if (last && !frozenPrefix && !strip && (calls.isNotEmpty() || result.stopReason == "pause_turn")) {
+                    rollback()
+                    strip = true
+                    continue
+                }
                 if (!rounds.continueTurn(calls.isNotEmpty(), result.stopReason)) {
                     val scope = replayScope(provider, s.model)
                     if (scope != null && !search.failedOver) replay = acc.replayOf(turn, result.raw, scope)
@@ -379,7 +391,9 @@ class ChatEngine(private val app: WristApp) {
                 acc.phase = "思考中…"
                 acc.publish(force = true)
             }
-            if (search.replayRejected) db.replays().deleteUpTo(sid, asstId)
+            if (search.replayRejected) replayScope(provider, s.model)?.let { scope ->
+                db.replays().delete(db.replays().sizes(sid, scope).map { it.messageId })
+            }
             if (acc.content.isBlank()) throw LlmException("模型没有返回内容")
             finalMsg = acc.toEntity(MsgStatus.DONE)
         } catch (e: CancellationException) {
@@ -442,7 +456,7 @@ class ChatEngine(private val app: WristApp) {
             val saved = db.replays().sizes(sid, scope).filter { it.messageId in ids }
             val drop = replayDrop(saved.map { it.bytes }, replayBudget(s.agent.compressAt))
             // 真的删掉，下一轮才不会又放回来、让前缀来回变
-            if (drop > 0) db.replays().deleteUpTo(sid, saved[drop - 1].messageId)
+            if (drop > 0) db.replays().delete(saved.take(drop).map { it.messageId })
             val text = answers.associateBy { it.id }
             for (r in saved.drop(drop)) {
                 val data = db.replays().data(r.messageId)?.let { runCatching { Http.json.parseToJsonElement(it) as JsonArray }.getOrNull() } ?: continue
@@ -504,28 +518,39 @@ class ChatEngine(private val app: WristApp) {
         var usageIn = 0
         var usageOut = 0
         var usageCached = 0
+        var usage = LlmEvent.Usage(0, 0)
         acc.phase = if (req.effort == Effort.OFF) "生成中…" else "思考中…"
         acc.publish(force = true)
-        LlmClient.stream(req).collect { ev ->
-            when (ev) {
-                is LlmEvent.Reasoning -> acc.onReasoning(ev.text)
-                is LlmEvent.Text -> acc.onText(ev.text)
-                is LlmEvent.SearchStarted -> acc.onSearch(ev.query)
-                is LlmEvent.SearchQuery -> acc.onSearchQuery(ev.query)
-                is LlmEvent.Sources -> acc.addSources(ev.sources)
-                is LlmEvent.ServerStep -> acc.onServerStep(ev.id, ev.kind, ev.title)
-                is LlmEvent.ServerStepDone -> acc.onServerStepDone(ev.id, ev.detail, ev.isError, ev.text, ev.result)
-                is LlmEvent.ToolCall -> calls += ev
-                is LlmEvent.Usage -> {
-                    usageIn = maxOf(usageIn, ev.input)
-                    usageOut = maxOf(usageOut, ev.output)
-                    usageCached = maxOf(usageCached, ev.cached)
-                }
-                is LlmEvent.Completed -> result = ev
-            }
+        val record = {
+            acc.addUsage(usage.copy(input = usageIn, output = usageOut, cached = usageCached))
+            acc.publish(force = true)
         }
-        acc.addUsage(usageIn, usageOut, usageCached)
-        acc.publish(force = true)
+        try {
+            LlmClient.stream(req).collect { ev ->
+                when (ev) {
+                    is LlmEvent.Reasoning -> acc.onReasoning(ev.text)
+                    is LlmEvent.Text -> acc.onText(ev.text)
+                    is LlmEvent.SearchStarted -> acc.onSearch(ev.query)
+                    is LlmEvent.SearchQuery -> acc.onSearchQuery(ev.query)
+                    is LlmEvent.Sources -> acc.addSources(ev.sources)
+                    is LlmEvent.ServerStep -> acc.onServerStep(ev.id, ev.kind, ev.title)
+                    is LlmEvent.ServerStepDone -> acc.onServerStepDone(ev.id, ev.detail, ev.isError, ev.text, ev.result)
+                    is LlmEvent.ToolCall -> calls += ev
+                    is LlmEvent.Usage -> {
+                        usageIn = maxOf(usageIn, ev.input)
+                        usageOut = maxOf(usageOut, ev.output)
+                        usageCached = maxOf(usageCached, ev.cached)
+                        if (ev.input >= usage.input) usage = ev
+                    }
+                    is LlmEvent.Completed -> result = ev
+                }
+            }
+        } catch (e: Exception) {
+            // 截断、断开的请求一样计费
+            if (usageIn > 0) record()
+            throw e
+        }
+        record()
         return result ?: throw LlmException("回答未正常结束")
     }
 
@@ -549,6 +574,8 @@ class ChatEngine(private val app: WristApp) {
         acc.phase = "$title…"
         val started = SystemClock.elapsedRealtime()
         val stepIndex = acc.addStep(Step(kind, tool.name, title, "进行中…", text = argsPreview(call.args)))
+        // 工具（尤其是等用户回答）可能要很久，这期间没有新内容触发落库，进程被杀就丢了
+        acc.save()
         val out = try {
             withTimeoutOrNull(tool.timeoutMs) { tool.run(args, ctx) }
                 ?: ToolOutput(
@@ -696,14 +723,16 @@ class ChatEngine(private val app: WristApp) {
     private suspend fun compress(sid: Long, s: AppSettings, generation: Long, force: Boolean): Boolean {
         val session = db.sessions().get(sid) ?: return false
         val upTo = session.summarizedUpTo
-        // 常规路径只返回一个整数，不解码整段历史的工具数据。工具记录按实际回传的上限计：
-        // 库里存着几十万字的网页全文，但每条回答最多只带 TOOL_LOG_PER_ANSWER 字，按全文算会过早压缩、白丢上下文
-        if (!force && estimateTokens(session.summary) +
-            db.messages().contextChars(sid, upTo, TOOL_LOG_PER_ANSWER) * 0.75 < s.agent.compressAt
-        ) return false
+        // 只取长度，不解码整段历史的工具数据。按实际会发送的内容计：原样回传的按原始消息，
+        // 其余每条回答最多带 TOOL_LOG_PER_ANSWER 字工具记录（库里存着几十万字的网页全文，按全文算会过早压缩）
+        val scope = s.provider?.let { replayScope(it, s.model) }.orEmpty()
+        val tokens = db.messages().weights(sid, upTo, TOOL_LOG_PER_ANSWER, scope).associate {
+            it.id to if (it.replayBytes > 0) it.replayBytes / REPLAY_BYTES_PER_TOKEN else (it.chars * 0.75).toInt()
+        }
+        if (!force && estimateTokens(session.summary) + tokens.values.sumOf { it.toLong() } < s.agent.compressAt) return false
         val all = db.messages().recent(sid, upTo, -1, false).asReversed()
         val msgs = all.filter { it.content.isNotBlank() }
-        val end = compressionEnd(msgs, s.agent.keepRecent)
+        val end = compressionEnd(msgs, s.agent.keepRecent, room = s.agent.compressAt / 2) { tokens[it.id] ?: 0 }
         if (end == 0) return false
         val old = msgs.take(end)
         val (p, model) = s.auxTarget() ?: return false
@@ -767,6 +796,8 @@ class ChatEngine(private val app: WristApp) {
         private var cachedTokens = 0
         private var contextTokens = 0
         private var requests = 0
+        private var headTokens = 0
+        private var headCached = 0
         var phase = ""
         private var lastPublish = 0L
         private var lastSave = SystemClock.elapsedRealtime()
@@ -926,12 +957,15 @@ class ChatEngine(private val app: WristApp) {
         }
 
         /** 每次请求都按完整上下文计费，所以累计值相加；另记最后一次请求的上下文大小（≈ 当前上下文占用） */
-        fun addUsage(i: Int, o: Int, cached: Int) {
-            inTokens += i
-            outTokens += o
-            cachedTokens += cached
-            if (i > 0) contextTokens = i
-            requests++
+        fun addUsage(u: LlmEvent.Usage) {
+            inTokens += u.input
+            outTokens += u.output
+            cachedTokens += u.cached
+            if (u.context > 0) contextTokens = u.context
+            if (requests++ == 0) {
+                headTokens = u.head
+                headCached = u.headCached
+            }
         }
 
         fun publish(force: Boolean = false) {
@@ -953,14 +987,19 @@ class ChatEngine(private val app: WristApp) {
             )
             if (!tasks.publish(generation) { _live.value = state }) return
             // 定期落库只为进程被杀时不丢内容；每次写库都会让聊天页重新查询整个会话，所以别太频繁
-            if (now - lastSave > 10_000) {
-                lastSave = now
-                val snapshot = toEntity(MsgStatus.STREAMING, final = false)
-                scope.launch(Dispatchers.IO) {
-                    runCatching {
-                        with(snapshot) {
-                            db.messages().saveSnapshot(id, content, reasoning, reasoningMs, steps, sources, inputTokens, outputTokens, durationMs)
-                        }
+            if (now - lastSave > 10_000) save()
+        }
+
+        fun save() {
+            lastSave = SystemClock.elapsedRealtime()
+            val snapshot = toEntity(MsgStatus.STREAMING, final = false)
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    with(snapshot) {
+                        db.messages().saveSnapshot(
+                            id, content, reasoning, reasoningMs, steps, sources, inputTokens, outputTokens, durationMs,
+                            cachedTokens, contextTokens, requests, headTokens, headCached,
+                        )
                     }
                 }
             }
@@ -992,6 +1031,8 @@ class ChatEngine(private val app: WristApp) {
                 cachedTokens = cachedTokens,
                 contextTokens = contextTokens,
                 requests = requests,
+                headTokens = headTokens,
+                headCached = headCached,
                 outputTokens = outTokens,
                 durationMs = now - startedAt,
             )

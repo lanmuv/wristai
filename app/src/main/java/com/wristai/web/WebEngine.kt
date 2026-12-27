@@ -1,26 +1,32 @@
 package com.wristai.web
 
 import android.app.Activity
+import android.app.ActivityOptions
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.RemoteException
 import android.os.SharedMemory
 import android.system.OsConstants
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
 import com.wristai.WristApp
 import com.wristai.llm.LlmException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * 另外安装的网页内核「腕上浏览器」（watch-web 工程，手表系统没有 WebView）。
@@ -33,7 +39,7 @@ object WebEngine {
     const val PACKAGE = "com.wristweb"
     internal const val CERTIFICATE = "d3129869b4fbf18d8d4c5041c37cd0c5e997d32e6b67815541abe017145a0bc1"
 
-    /** 能配合使用的最低版本 */
+    /** 能配合使用的最低版本。1.2 起认识 [NEED_BODY]，旧版不认识也不影响 */
     const val MIN_VERSION = 1L
 
     private val app: Context get() = WristApp.instance
@@ -45,6 +51,9 @@ object WebEngine {
         val certificate = CERTIFICATE.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         info.longVersionCode.takeIf { pm.hasSigningCertificate(PACKAGE, certificate, PackageManager.CERT_INPUT_SHA256) }
     }.getOrNull()
+
+    /** 装的那个的版本名，不管是不是我们的包 */
+    fun installedName(): String? = runCatching { app.packageManager.getPackageInfo(PACKAGE, 0).versionName }.getOrNull()
 
     fun isReady() = (installedVersion() ?: 0) >= MIN_VERSION
 
@@ -62,20 +71,51 @@ object WebEngine {
         return withContext(Dispatchers.IO) { Rendered(answer.getString(URL).orEmpty(), answer.takeText(BODY)) }
     }
 
-    /** 在手表上显示网页，用户关掉后返回 */
-    suspend fun browse(activity: Activity, url: String) {
+    private var opening = false
+
+    /** 在手表上显示网页，用户关掉后返回。上一个还没显示出来时再点不算 */
+    suspend fun browse(activity: ComponentActivity, url: String): Unit = withContext(Dispatchers.Main) {
+        if (opening) return@withContext
+        opening = true
         try {
-            submit(OPEN, onReady = { page -> activity.startIntentSender(page.intentSender, null, 0, 0, 0) }) {
+            submit(OPEN, onReady = { page ->
+                opening = false
+                // 等内核启动时用户已经离开，就不要再弹出来
+                if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) throw LlmException(CANCELLED)
+                open(activity, page)
+            }) {
                 putString(URL, url)
-            }
+                putString(TITLE, url.toHttpUrlOrNull()?.host.orEmpty())
+                // 这里不用网页源码。不说明的话，点「完成」要等内核取完整页源码才能回来
+                putBoolean(NEED_BODY, false)
+            }.closeTexts()
         } catch (e: LlmException) {
             if (e.message != CANCELLED) throw e
+        } finally {
+            opening = false
         }
+    }
+
+    private fun open(activity: Activity, page: PendingIntent) {
+        // 安卓 14 起，启动别的应用给的页面要明确同意用自己的前台身份
+        val options = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+                .toBundle()
+        } else {
+            null
+        }
+        activity.startIntentSender(page.intentSender, null, 0, 0, 0, options)
     }
 
     // ---- 以下都在主线程 ----
 
     private class Waiting(val answer: CompletableDeferred<Bundle>, var onReady: ((PendingIntent) -> Unit)?)
+
+    /** 内核不认识调用方时不会答复，所以不能一直等 */
+    private fun expectReady(request: Waiting) = main.postDelayed({
+        if (request.onReady != null) request.answer.completeExceptionally(LlmException("网页内核没有响应，请更新或重装腕上浏览器"))
+    }, START_TIMEOUT)
 
     private val main = Handler(Looper.getMainLooper())
     private val waiting = HashMap<Int, Waiting>()
@@ -92,11 +132,16 @@ object WebEngine {
                     val page = data.getParcelable<PendingIntent>(PAGE)
                     val open = onReady
                     onReady = null
-                    runCatching { open!!(page!!) }.onFailure { answer.completeExceptionally(LlmException("网页内核打不开网页")) }
+                    runCatching { open!!(page!!) }.onFailure {
+                        answer.completeExceptionally(it as? LlmException ?: LlmException("网页内核打不开网页"))
+                    }
                 }
-                RESULT -> waiting.remove(id)?.answer?.run {
+                RESULT -> {
+                    val answer = waiting.remove(id)?.answer
                     val error = data.getString(ERROR)
-                    if (error == null) complete(data) else completeExceptionally(LlmException(error))
+                    // 已经不等了（停止、超时）的结果要自己释放
+                    if (error != null) answer?.completeExceptionally(LlmException(error))
+                    else if (answer?.complete(data) != true) data.closeTexts()
                 }
             }
             true
@@ -140,7 +185,10 @@ object WebEngine {
             val bound = runCatching { app.bindService(intent, it, Context.BIND_AUTO_CREATE) }.getOrDefault(false)
             if (!bound) it.drop("网页内核启动不了，请重新安装")
         }
-        return withTimeoutOrNull(START_TIMEOUT) { current.remote.await() } ?: throw LlmException("网页内核启动超时")
+        withTimeoutOrNull(START_TIMEOUT) { current.remote.await() }?.let { return it }
+        // 不扔掉的话，马上重试还是等这个没有反应的连接
+        current.drop("网页内核启动超时，请再试一次")
+        throw LlmException("网页内核启动超时，请再试一次")
     }
 
     private suspend fun submit(what: Int, onReady: ((PendingIntent) -> Unit)? = null, fill: Bundle.() -> Unit): Bundle =
@@ -150,14 +198,20 @@ object WebEngine {
             main.removeCallbacks(release)
             val id = ++nextId
             val answer = CompletableDeferred<Bundle>()
-            waiting[id] = Waiting(answer, onReady)
+            val request = Waiting(answer, onReady).also { waiting[id] = it }
             var remote: Messenger? = null
             try {
                 remote = connect()
-                remote.send(Message.obtain(null, what).apply {
-                    data = Bundle().apply { putInt(ID, id); fill() }
-                    replyTo = receiver
-                })
+                val content = Bundle().apply { putInt(ID, id); fill() }
+                try {
+                    remote.send(Message.obtain(null, what).apply { data = content; replyTo = receiver })
+                } catch (e: RemoteException) {
+                    link?.drop("网页内核退出了，请再试一次")
+                    throw LlmException("网页内核退出了，请再试一次")
+                } finally {
+                    content.closeTexts()
+                }
+                if (onReady != null) expectReady(request)
                 answer.await()
             } finally {
                 // 还没等到答复就离开了（停止、超时）
@@ -174,11 +228,21 @@ object WebEngine {
     private fun Bundle.putText(key: String, text: String) {
         val bytes = text.toByteArray()
         val memory = SharedMemory.create(null, bytes.size + 1)
-        val buffer = memory.mapReadWrite()
-        buffer.put(bytes)
-        SharedMemory.unmap(buffer)
-        memory.setProtect(OsConstants.PROT_READ)
         putParcelable(key, memory)
+        val buffer = memory.mapReadWrite()
+        try {
+            buffer.put(bytes)
+        } finally {
+            SharedMemory.unmap(buffer)
+        }
+        memory.setProtect(OsConstants.PROT_READ)
+    }
+
+    /** 对方收到的是另一份句柄，自己这份不关的话要等垃圾回收 */
+    @Suppress("DEPRECATION")
+    private fun Bundle.closeTexts() {
+        classLoader = SharedMemory::class.java.classLoader
+        keySet().toList().forEach { (get(it) as? SharedMemory)?.close() }
     }
 
     @Suppress("DEPRECATION")
@@ -187,10 +251,11 @@ object WebEngine {
         return getParcelable<SharedMemory>(key)?.use {
             if (it.size > MAX_BODY) throw LlmException("网页太大")
             val buffer = it.mapReadOnly()
-            val bytes = ByteArray(it.size - 1)
-            buffer.get(bytes)
-            SharedMemory.unmap(buffer)
-            String(bytes)
+            try {
+                String(ByteArray(it.size - 1).also(buffer::get))
+            } finally {
+                SharedMemory.unmap(buffer)
+            }
         }.orEmpty()
     }
 
@@ -207,6 +272,8 @@ object WebEngine {
     private const val READY = 11
     private const val ID = "id"
     private const val URL = "url"
+    private const val TITLE = "title"
+    private const val NEED_BODY = "needBody"
     private const val JS = "js"
     private const val MAX_WAIT = "maxWait"
     private const val BODY = "body"

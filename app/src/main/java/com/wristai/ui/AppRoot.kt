@@ -1,6 +1,6 @@
 package com.wristai.ui
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -125,7 +125,7 @@ fun AppRoot(permissions: Permissions) {
 /** 点回答和来源里的链接：装了网页内核就在手表上打开，否则和以前一样交给系统 */
 @Composable
 private fun rememberLinks(): UriHandler {
-    val activity = LocalContext.current as Activity
+    val activity = LocalContext.current as ComponentActivity
     val system = LocalUriHandler.current
     return remember(activity, system) {
         object : UriHandler {
@@ -152,7 +152,7 @@ private fun ToastHost() {
     LaunchedEffect(Unit) {
         engine.notice.collect { msg ->
             text = msg
-            delay(2600)
+            delay(2600L + (msg.length - 30).coerceAtLeast(0) * 70)
             if (text == msg) text = null
         }
     }

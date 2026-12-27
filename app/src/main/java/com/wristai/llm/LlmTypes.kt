@@ -69,8 +69,15 @@ sealed interface LlmEvent {
         val result: String = "",
     ) : LlmEvent
     data class ToolCall(val id: String, val name: String, val args: String) : LlmEvent
-    /** input 含缓存命中的部分；cached 是其中命中缓存的 token 数 */
-    data class Usage(val input: Int, val output: Int, val cached: Int = 0) : LlmEvent
+    /**
+     * input 含缓存命中的部分；cached 是其中命中缓存的 token 数。
+     * 服务端搜索在一次请求里要让模型读好几遍上下文，input 是这几遍之和：
+     * [context] 是结束时真正的上下文大小，[head] / [headCached] 是第一遍（还没有搜索结果时）的输入量和命中量。
+     */
+    data class Usage(
+        val input: Int, val output: Int, val cached: Int = 0,
+        val context: Int = input, val head: Int = input, val headCached: Int = cached,
+    ) : LlmEvent
     /** 本次请求结束：raw 为协议原生的 assistant 内容，供工具循环回传 */
     data class Completed(
         val raw: JsonElement, val stopReason: String,

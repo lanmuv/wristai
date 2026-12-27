@@ -69,13 +69,14 @@ interface SessionDao {
 data class ToolRow(val id: Long, val steps: String, val sources: String)
 data class MessageDetails(val reasoning: String, val steps: String, val sources: String)
 data class ExportRow(val id: Long, val role: String, val content: String, val reasoning: String, val createdAt: Long)
+data class MessageWeight(val id: Long, val chars: Int, val replayBytes: Int)
 data class UserExcerpt(val id: Long, val content: String)
 
 // 兼容旧版的超大记录，避免一次把超出 CursorWindow 的工具 JSON 搬到应用进程。
 private const val TOOL_COLUMNS = "CASE WHEN length(CAST(steps AS BLOB)) <= 1048576 THEN steps ELSE '' END AS steps, " +
     "CASE WHEN length(CAST(sources AS BLOB)) <= 393216 THEN sources ELSE '' END AS sources"
 private const val DISPLAY_COLUMNS = "id, sessionId, role, content, reasoningMs, status, error, model, " +
-    "inputTokens, outputTokens, createdAt, durationMs, cachedTokens, contextTokens, requests, '' AS steps, '' AS sources"
+    "inputTokens, outputTokens, createdAt, durationMs, cachedTokens, contextTokens, requests, headTokens, headCached, '' AS steps, '' AS sources"
 private const val HISTORY_FILTER = "sessionId = :sid AND id > :upTo AND status IN (0,3) AND content != ''"
 
 @Dao
@@ -94,9 +95,14 @@ interface MessageDao {
         "FROM messages WHERE " + HISTORY_FILTER + " ORDER BY id DESC LIMIT :limit")
     suspend fun recent(sid: Long, upTo: Long, limit: Int, withReasoning: Boolean): List<MessageEntity>
 
-    /** 历史大约会占多少字；每条的工具数据最多按 [toolCap] 字算（实际回传时有同样的上限） */
-    @Query("SELECT COALESCE(SUM(length(content) + MIN(length(steps) + length(sources), :toolCap)), 0) FROM messages WHERE " + HISTORY_FILTER)
-    suspend fun contextChars(sid: Long, upTo: Long, toolCap: Int): Long
+    /**
+     * 每条历史消息大约多大：能原样回传的按原始消息的字节数，其余按正文加工具数据的字数
+     *（工具数据最多按 [toolCap] 字算，实际回传时有同样的上限）
+     */
+    @Query("SELECT id, length(content) + MIN(length(steps) + length(sources), :toolCap) AS chars, " +
+        "COALESCE((SELECT bytes FROM replays WHERE messageId = messages.id AND scope = :scope), 0) AS replayBytes " +
+        "FROM messages WHERE " + HISTORY_FILTER)
+    suspend fun weights(sid: Long, upTo: Long, toolCap: Int, scope: String): List<MessageWeight>
 
     @Query("SELECT id FROM messages WHERE " + HISTORY_FILTER + " ORDER BY id")
     suspend fun historyIds(sid: Long, upTo: Long): List<Long>
@@ -117,9 +123,9 @@ interface MessageDao {
 
     /** 把会话里 id <= upTo 的消息（不含生成中的）复制到另一个会话，顺序不变 */
     @Query("""INSERT INTO messages (sessionId, role, content, reasoning, reasoningMs, steps, sources, status, error, model,
-        inputTokens, outputTokens, createdAt, durationMs, cachedTokens, contextTokens, requests)
+        inputTokens, outputTokens, createdAt, durationMs, cachedTokens, contextTokens, requests, headTokens, headCached)
         SELECT :target, role, content, reasoning, reasoningMs, steps, sources, status, error, model,
-        inputTokens, outputTokens, createdAt, durationMs, cachedTokens, contextTokens, requests
+        inputTokens, outputTokens, createdAt, durationMs, cachedTokens, contextTokens, requests, headTokens, headCached
         FROM messages WHERE sessionId = :sid AND id <= :upTo AND status != 1 ORDER BY id""")
     suspend fun copyTo(sid: Long, target: Long, upTo: Long)
 
@@ -144,10 +150,12 @@ interface MessageDao {
     /** 终态落库后，排队中的旧快照不能再修改这条消息。 */
     @Query("""UPDATE messages SET content = :content, reasoning = :reasoning, reasoningMs = :reasoningMs,
         steps = :steps, sources = :sources, inputTokens = :inputTokens, outputTokens = :outputTokens,
-        durationMs = :durationMs WHERE id = :id AND status = 1""")
+        durationMs = :durationMs, cachedTokens = :cachedTokens, contextTokens = :contextTokens, requests = :requests,
+        headTokens = :headTokens, headCached = :headCached WHERE id = :id AND status = 1""")
     suspend fun saveSnapshot(
         id: Long, content: String, reasoning: String, reasoningMs: Long, steps: String,
         sources: String, inputTokens: Int, outputTokens: Int, durationMs: Long,
+        cachedTokens: Int, contextTokens: Int, requests: Int, headTokens: Int, headCached: Int,
     )
 
     @Query("DELETE FROM messages WHERE id = :id")
@@ -183,11 +191,14 @@ interface ReplayDao {
     @Query("INSERT OR REPLACE INTO replays (messageId, scope, data, bytes) SELECT :to, scope, data, bytes FROM replays WHERE messageId = :from")
     suspend fun copy(from: Long, to: Long)
 
+    @Query("DELETE FROM replays WHERE messageId IN (:ids)")
+    suspend fun delete(ids: List<Long>)
+
     @Query("DELETE FROM replays WHERE messageId <= :upTo AND messageId IN (SELECT id FROM messages WHERE sessionId = :sid)")
     suspend fun deleteUpTo(sid: Long, upTo: Long)
 
-    /** 服务端缓存最多留几天，太旧的不再占空间 */
-    @Query("DELETE FROM replays WHERE messageId IN (SELECT id FROM messages WHERE createdAt < :before)")
+    /** 服务端缓存最多留几天，太久没聊的会话不再占空间。还在聊的会话整个留着：只删旧的那些，后面的缓存会跟着作废 */
+    @Query("DELETE FROM replays WHERE messageId IN (SELECT id FROM messages WHERE sessionId IN (SELECT id FROM sessions WHERE updatedAt < :before))")
     suspend fun deleteBefore(before: Long)
 }
 
