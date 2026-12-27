@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -116,9 +117,9 @@ fun ChatScreen(active: Boolean) {
             ?.let { runCatching { Http.json.decodeFromString(ListSerializer(String.serializer()), it) }.getOrNull() }
             .orEmpty()
     }
-    val listState = rememberLazyListState()
+    val listState = key(sid) { rememberLazyListState() }
     val scope = rememberCoroutineScope()
-    val atBottom by remember { derivedStateOf { listState.firstVisibleItemIndex <= 1 } }
+    val atBottom by remember(listState) { derivedStateOf { !listState.canScrollBackward } }
 
     // 后台预热最近消息的 Markdown：滑动时直接命中缓存，不在 UI 线程现解析
     val accent = p.accent
@@ -146,7 +147,7 @@ fun ChatScreen(active: Boolean) {
 
     // 新消息出现时，如果本来就在底部附近，跟随到底部
     LaunchedEffect(messages.size, sid) {
-        if (listState.firstVisibleItemIndex <= 3) listState.animateScrollToItem(0)
+        if (atBottom) listState.animateScrollToItem(0)
     }
 
     fun copy(text: String) {
