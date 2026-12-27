@@ -61,6 +61,7 @@ import com.wristai.ui.common.MenuItem
 import com.wristai.ui.common.Pill
 import com.wristai.ui.common.RoundButton
 import com.wristai.ui.common.WIcons
+import com.wristai.ui.common.confirm
 import com.wristai.ui.common.crownScroll
 import com.wristai.ui.common.horizontalScrollContained
 import com.wristai.ui.common.menu
@@ -76,6 +77,14 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
+
+internal fun restartWarningCount(messages: List<MessageEntity>, message: MessageEntity): Int {
+    val index = messages.indexOfFirst { it.id == message.id }
+    if (index < 0) return 0
+    val count = messages.lastIndex - index
+    // 最后一问及其回答算同一轮。
+    return if (count == 1 && message.role == "user" && messages.last().role == "assistant") 0 else count
+}
 
 @Composable
 fun ChatScreen(active: Boolean) {
@@ -145,12 +154,18 @@ fun ChatScreen(active: Boolean) {
         engine.notify("已复制")
     }
 
+    fun restart(m: MessageEntity, action: () -> Unit) {
+        val count = restartWarningCount(messages, m)
+        if (count == 0) action()
+        else overlays.confirm("会删掉后面的 $count 条消息，继续？", yes = "继续", danger = true, onYes = action)
+    }
+
     fun userMenu(m: MessageEntity) = overlays.menu(
         null,
         listOf(
-            MenuItem("重试") { engine.retryFrom(m.id) },
+            MenuItem("重试") { restart(m) { engine.retryFrom(m.id) } },
             MenuItem("编辑后重发") {
-                overlays.input(TextRequest("编辑消息", initial = m.content) { t -> engine.editAndResend(m.id, t) })
+                overlays.input(TextRequest("编辑消息", initial = m.content) { t -> if (t.isNotBlank()) restart(m) { engine.editAndResend(m.id, t) } })
             },
             MenuItem("复制") { copy(m.content) },
             MenuItem("朗读") { app.voice.speak(m.id, m.content) },
@@ -161,7 +176,7 @@ fun ChatScreen(active: Boolean) {
     fun assistantMenu(m: MessageEntity) = overlays.menu(
         null,
         listOf(
-            MenuItem("重新生成") { engine.regenerate(m.id) },
+            MenuItem("重新生成") { restart(m) { engine.regenerate(m.id) } },
             MenuItem("朗读") { app.voice.speak(m.id, m.content) },
             MenuItem("复制") { copy(m.content) },
             MenuItem("从这里分支") { engine.branchFrom(m.id) },
@@ -220,7 +235,7 @@ fun ChatScreen(active: Boolean) {
                         live = if (m.id == liveId) liveState.value?.takeIf { it.messageId == m.id } else null,
                         speaking = speaking == m.id,
                         onSpeak = { app.voice.toggleSpeak(m.id, m.content) },
-                        onRetry = { engine.regenerate(m.id) },
+                        onRetry = { restart(m) { engine.regenerate(m.id) } },
                         onLongClick = { assistantMenu(m) },
                     )
                 }
