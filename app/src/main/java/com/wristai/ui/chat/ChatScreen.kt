@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -211,7 +212,7 @@ fun ChatScreen(active: () -> Boolean) {
 
     val activity = ctx as ComponentActivity
     val files = LocalFilePicker.current
-    val actions = remember(sid) {
+    val actions = remember(sid, listState) {
         object : ChatActions {
             private fun find(id: Long) = page.value?.messages?.firstOrNull { it.id == id }
             override fun userMenu(m: MessageEntity) = showUserMenu(m)
@@ -219,6 +220,7 @@ fun ChatScreen(active: () -> Boolean) {
             override fun retry(id: Long) { find(id)?.let { m -> restart(m) { engine.regenerate(id) } } }
             override fun speak(m: MessageEntity) = app.voice.toggleSpeak(m.id, m.content)
             override fun openPage(id: String) = openMadePage(activity, overlays, id)
+            override fun grew(px: Int) { scope.launch { listState.scrollBy(px.toFloat()) } }
         }
     }
 

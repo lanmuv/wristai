@@ -22,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -41,13 +42,15 @@ import kotlinx.coroutines.flow.catch
  * 完成后整体折叠成一行摘要，点开后每一项还能单独展开看详情。
  */
 @Composable
-internal fun ProcessView(msgId: Long, /** 还没读出来时是 null，先占一行的高度 */ items: List<ProcItem>?, streaming: Boolean, totalMs: Long) {
+internal fun ProcessView(msgId: Long, /** 还没读出来时是 null，先占一行的高度 */ items: List<ProcItem>?, streaming: Boolean, totalMs: Long, onGrow: (Int) -> Unit = {}) {
     if (items != null && items.isEmpty()) return
     var open by rememberSaveable(msgId) { mutableStateOf(false) }
     val p = LocalPalette.current
     val expanded = streaming || open
+    val pin = remember(msgId, streaming) { Pin() }
     Column(
         Modifier
+            .onSizeChanged { pin.sized(it.height, onGrow) }
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(Color(0xFF15181C))
@@ -58,7 +61,7 @@ internal fun ProcessView(msgId: Long, /** 还没读出来时是 null，先占一
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clickable { open = !open },
+                    .clickable { pin.on = true; open = !open },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(WIcons.Brain, null, Modifier.size(14.dp), tint = p.accent)
@@ -81,14 +84,26 @@ internal fun ProcessView(msgId: Long, /** 还没读出来时是 null，先占一
             val running by engine.translating.collectAsState()
             items?.forEachIndexed { i, item ->
                 val translated = saved.firstOrNull { it.start == item.start }?.text
-                ProcRow(msgId, i, item, translated ?: running[engine.translationKey(msgId, item.start)], translated != null, streaming)
+                ProcRow(msgId, i, item, translated ?: running[engine.translationKey(msgId, item.start)], translated != null, streaming) { pin.on = true }
             }
         }
     }
 }
 
+/** 会话列表从底部排起，展开的内容会把点的那一行往上顶。点过以后，高度每变一次就让列表滚回同样多，点的地方留在原处 */
+private class Pin {
+    var on = false
+    private var height = -1
+
+    fun sized(now: Int, onGrow: (Int) -> Unit) {
+        val change = now - height
+        if (on && height >= 0 && change != 0) onGrow(change)
+        height = now
+    }
+}
+
 @Composable
-private fun ProcRow(msgId: Long, index: Int, item: ProcItem, translation: String?, translated: Boolean, streaming: Boolean) {
+private fun ProcRow(msgId: Long, index: Int, item: ProcItem, translation: String?, translated: Boolean, streaming: Boolean, onTouch: () -> Unit) {
     var open by rememberSaveable(msgId, index) { mutableStateOf(false) }
     var original by rememberSaveable(msgId, index) { mutableStateOf(false) }
     val p = LocalPalette.current
@@ -98,7 +113,7 @@ private fun ProcRow(msgId: Long, index: Int, item: ProcItem, translation: String
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable(enabled = canOpen) { open = !open }
+                .clickable(enabled = canOpen) { onTouch(); open = !open }
                 .padding(vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -140,6 +155,7 @@ private fun ProcRow(msgId: Long, index: Int, item: ProcItem, translation: String
                             .padding(start = 12.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .clickable(enabled = translation == null || translated) {
+                                onTouch()
                                 if (translation == null) WristApp.instance.engine.translate(msgId, item.start, item.text) else original = !original
                             }
                             .padding(horizontal = 4.dp, vertical = 5.dp),

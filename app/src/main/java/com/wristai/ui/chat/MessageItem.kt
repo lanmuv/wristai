@@ -66,7 +66,7 @@ internal fun ChatRowView(row: ChatRow, speaking: Boolean, actions: ChatActions) 
             .padding(top = top),
     ) {
         when (row) {
-            is ChatRow.Proc -> ProcessRow(row)
+            is ChatRow.Proc -> ProcessRow(row, actions::grew)
             is ChatRow.Block -> MarkdownBlock(row.block, cache = row.settled)
             is ChatRow.Phase -> Text(row.text, fontSize = 12.sp, color = WColors.textDim)
             is ChatRow.Status -> StatusRow(row) { actions.retry(row.id) }
@@ -85,6 +85,9 @@ internal interface ChatActions {
     fun retry(id: Long)
     fun speak(m: MessageEntity)
     fun openPage(id: String)
+
+    /** 点开的内容高了多少像素：列表跟着滚，让点的那一行不动 */
+    fun grew(px: Int)
 }
 
 private const val LONG_MESSAGE = 400
@@ -131,14 +134,14 @@ private fun rememberDetails(id: Long, status: Int): Details? = produceState(Mess
 }.value
 
 @Composable
-private fun ProcessRow(row: ChatRow.Proc) {
+private fun ProcessRow(row: ChatRow.Proc, onGrow: (Int) -> Unit) {
     if (row.live != null) return ProcessView(row.id, row.live, streaming = true, totalMs = 0)
     val show = LocalSettings.current.ui.showReasoning
     val details = rememberDetails(row.id, row.status)
     val items = remember(details, show) {
         details?.let { Process.items(it.tools.steps, it.reasoning, row.reasoningMs, streaming = false, thinkingNow = false, showReasoning = show) }
     }
-    ProcessView(row.id, items, streaming = false, totalMs = row.totalMs)
+    ProcessView(row.id, items, streaming = false, totalMs = row.totalMs, onGrow = onGrow)
 }
 
 @Composable
